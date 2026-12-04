@@ -14,7 +14,7 @@ glmIBGS(
   n.draws = 250,
   inv.temp = 0.5,
   ebic.gamma = 1,
-  criterion = c("AIC", "BIC", "AICc", "exBIC"),
+  criterion = c("SIC", "AIC", "BIC", "AICc", "exBIC"),
   family = c("gaussian", "binomial", "poisson"),
   weights = NULL,
   n.cores = 1L,
@@ -34,7 +34,7 @@ glmIBGS(
 
 \item{n.keep}{the number of selected predictors in first step, default is 20}
 
-\item{threshold}{the threshold to select the important predictors in second step, default is 0.9}
+\item{threshold}{the threshold to select the important predictors in second step, default is 0.9. Between refinement iterations the predictors whose inclusion probability in the combined chain exceeds it form the important set, which is kept in every block fit of the next screen; if none exceeds it, only the most probable one is kept.}
 
 \item{permute}{the coordinate visiting order within each Gibbs sweep.
 \code{TRUE} (default) draws a fresh random permutation each sweep, so every
@@ -52,7 +52,10 @@ supplied value is held in \code{[max(0, 1 - log(n)/(2 log(p))), 1]}: a
 smaller value is raised to that floor and a larger one lowered to 1, with a
 message reporting the change.}
 
-\item{criterion}{the selected model selection criterion from AIC, AICc, BIC and exBIC}
+\item{criterion}{the model selection criterion: SIC (the default), AIC, BIC, AICc or exBIC.
+SIC is the criterion of abess (Zhu et al., 2020, PNAS 117, 33117--33123):
+\eqn{-2\log L + m \log(p) \log\log(n)} for a model with \eqn{m} predictors;
+its per-predictor penalty lies between those of BIC and exBIC.}
 
 \item{family}{the model family: "gaussian", "binomial" or "poisson"}
 

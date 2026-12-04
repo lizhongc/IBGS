@@ -9,14 +9,14 @@ lmeGibbs(
   Z = NULL,
   varcomp = NULL,
   V = NULL,
-  max.size = ncol(x),
+  max.size = NULL,
   permute = TRUE,
   n.models = 10,
   threshold = 0.9,
   n.draws = 1000,
   inv.temp = 0.5,
   ebic.gamma = 1,
-  criterion = c("AIC", "BIC", "AICc", "exBIC"),
+  criterion = c("SIC", "AIC", "BIC", "AICc", "exBIC"),
   cor.check = NULL
 )
 }
@@ -26,7 +26,10 @@ lmeGibbs(
 \item{x}{the fixed-effect predictors}
 
 \item{group}{a grouping factor (length \code{nrow(x)}) for a random
-intercept}
+intercept.  Its variance ratio is estimated once by REML, from the full model
+when \code{ncol(x) <= nrow(x) - 2} and the random intercept is identifiable
+there (linearly dependent columns are dropped first), otherwise from the
+intercept-only model; the fixed-effect search then holds it fixed.}
 
 \item{Z}{a random-effects design matrix (general random part)}
 
@@ -35,15 +38,24 @@ used with \code{Z}}
 
 \item{V}{the marginal covariance \code{V} (n x n), supplied directly}
 
-\item{max.size}{the maximal number of fixed predictors in a candidate model,
-default is \code{ncol(x)}}
+\item{max.size}{the maximal number of fixed predictors in a candidate model.
+\code{NULL} (default) uses the size cap of abess (Zhu et al., 2020),
+\code{round(n / (log(log(n)) * log(p)))} held in \code{[2, p]}; \code{ncol(x)}
+gives no cap.  With a criterion whose penalty is constant per predictor the
+target at \code{inv.temp = 0.5} is BIC combined with an independent Bernoulli
+prior on inclusion; when that prior expects more predictors than the cap allows
+(\code{prior.size > max.size}) and at least 10\% of the recorded models sit at
+the cap, a warning says so, because the inclusion probabilities are then
+conditional on the cap.}
 
 \item{permute}{the coordinate visiting order within each Gibbs sweep.
 \code{TRUE} (default) draws a fresh random permutation each sweep, so every
 predictor is updated exactly once per sweep (without replacement);
 \code{FALSE} uses a fixed in-order systematic sweep.}
 
-\item{n.models}{the number of top selected models, default is 10}
+\item{n.models}{the number of top selected models, default is 10;
+\code{Inf} keeps every distinct recorded model, so that \code{model.freq} and
+\code{model.prob.rb} cover all visited models.}
 
 \item{threshold}{the threshold to select the important predictors, default 0.9}
 
@@ -58,7 +70,9 @@ supplied value is held in \code{[max(0, 1 - log(n)/(2 log(p))), 1]}: a
 smaller value is raised to that floor and a larger one lowered to 1, with a
 message reporting the change.}
 
-\item{criterion}{the model selection criterion: AIC, BIC, AICc or exBIC}
+\item{criterion}{the model selection criterion: SIC (the default), AIC, BIC, AICc or exBIC
+(the criterion of abess, Zhu et al., 2020: \code{-2 logLik + m log(p) log(log(n))}
+for a model with \code{m} predictors)}
 
 \item{cor.check}{optional correlation threshold; \code{NULL} (default) skips the
 check.  A scalar such as \code{0.9999} stops if any pair of predictors has
@@ -74,8 +88,17 @@ an object of class \code{"IBGS"} summarising the search, with
   every generation), \code{criterion} (the criterion name) and, when the random
   part is given via \code{group} or \code{Z} + \code{varcomp}, \code{re} (the
   random-effect BLUPs used for conditional prediction; a directly supplied
-  \code{V} gives the fixed-effect fit without \code{re}).  Has \code{print},
-  \code{summary}, \code{coef} and \code{plot} methods.
+  \code{V} gives the fixed-effect fit without \code{re}), \code{max.size} (the size cap used), \code{prior.size} (the expected number
+  of predictors under the Bernoulli prior implied by the criterion, \code{NA} for
+  AICc), \code{at.cap} (the share of recorded models at the cap),
+  \code{marginal.prob.rb} (the Rao-Blackwellised inclusion probability: the full
+  conditional probability of inclusion at each recorded visit to a predictor,
+  averaged over the visits; every candidate is fitted exactly, so it has no
+  approximation error), \code{model.prob.rb} (the Rao-Blackwellised probability of
+  each top model) and \code{rb.unvisited} (the estimated probability of the models
+  the chain never recorded), as in \code{\link{glmGibbs}}.  Has \code{print},
+  \code{summary}, \code{coef} and \code{plot} methods; \code{coef} and
+  \code{predict} accept \code{weights = "rb"}.
 }
 \description{
 The standalone (non-block) Metropolis-within-Gibbs sampler that selects the

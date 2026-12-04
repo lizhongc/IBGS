@@ -82,7 +82,7 @@ SEXP ibgs_glm(SEXP y, SEXP X, SEXP pw, SEXP niter, SEXP H, SEXP kapp, SEXP tau, 
         error("ibgs_glm: out of memory or numerical failure");
     }
 
-    int nm_req = summnm(REAL(msic), lenf, asInteger(nmod));
+    int nm_req = summnmpat(omat, REAL(msic), lenf, ps, asInteger(nmod));
     if (nm_req < 0)
     {
         R_Free(omat);
@@ -128,11 +128,16 @@ SEXP ibgs_glm(SEXP y, SEXP X, SEXP pw, SEXP niter, SEXP H, SEXP kapp, SEXP tau, 
 /* .Call: the standalone (non-block) Gibbs sampler + summary.          */
 /*   Inputs mirror init.c; X is the n x p design, pw the weights, nmod  */
 /*   the number of top models.  Returns list(coef, model.ic, model.freq,*/
-/*   ic.trace, v.prob) (no sel: the search ranges over all p columns).  */
+/*   ic.trace, v.prob, v.prob.rb, model.prob.rb, rb.unvisited,          */
+/*   rb.unvisited.split, size.trace) (no sel: all p columns are        */
+/*   searched; size.trace = predictors in each recorded model).  split */
+/*   = TRUE also fills a second-half accumulator for rbsplit; else the  */
+/*   last element is NULL.                                              */
 /* ------------------------------------------------------------------ */
-SEXP gibbs_sampler_glm(SEXP y, SEXP X, SEXP pw, SEXP nvar, SEXP perm, SEXP len, SEXP k, SEXP gam, SEXP info, SEXP fam, SEXP nmod)
+SEXP gibbs_sampler_glm(SEXP y, SEXP X, SEXP pw, SEXP nvar, SEXP perm, SEXP len, SEXP k, SEXP gam, SEXP info, SEXP fam, SEXP nmod, SEXP split, SEXP exch)
 {
     int n = nrows(X), p = ncols(X), nlen = asInteger(len), family = asInteger(fam);
+    int dosplit = asLogical(split);
     SEXP y2 = PROTECT(coerceVector(y, REALSXP));
     SEXP X2 = PROTECT(coerceVector(X, REALSXP));
     SEXP pw2 = PROTECT(coerceVector(pw, REALSXP));
@@ -142,24 +147,36 @@ SEXP gibbs_sampler_glm(SEXP y, SEXP X, SEXP pw, SEXP nvar, SEXP perm, SEXP len, 
     for (int j = 0; j < p; j++) xs[j] = j;
     SEXP msic  = PROTECT(allocVector(REALSXP, nlen));
     SEXP vprob = PROTECT(allocVector(REALSXP, p));
+    SEXP vrb   = PROTECT(allocVector(REALSXP, p));
+    SEXP msz   = PROTECT(allocVector(INTSXP, nlen));
+    rbmt rbm;
+    rbmt rbh;
+    rbminit(&rbm);
+    rbminit(&rbh);
 
     GetRNGstate();
-    int fail = gibbssam(REAL(y2), REAL(X2), REAL(pw2), n, p, asInteger(nvar), asLogical(perm), nlen, asReal(k), asReal(gam), asInteger(info), family, omat, REAL(msic), REAL(vprob));
+    int fail = gibbssam(REAL(y2), REAL(X2), REAL(pw2), n, p, asInteger(nvar), asLogical(perm), nlen, asReal(k), asReal(gam), asInteger(info), family, omat, REAL(msic), REAL(vprob), REAL(vrb), &rbm, dosplit ? &rbh : NULL, asLogical(exch));
     PutRNGstate();
     if (fail)
     {
         R_Free(omat);
         R_Free(xs);
-        UNPROTECT(5);
+        rbmfree(&rbm);
+        rbmfree(&rbh);
+        UNPROTECT(7);
         error("gibbs_sampler_glm: out of memory or numerical failure");
     }
 
-    int nm_req = summnm(REAL(msic), nlen, asInteger(nmod));
+    omsize(omat, nlen, p, INTEGER(msz));
+
+    int nm_req = summnmpat(omat, REAL(msic), nlen, p, asInteger(nmod));
     if (nm_req < 0)
     {
         R_Free(omat);
         R_Free(xs);
-        UNPROTECT(5);
+        rbmfree(&rbm);
+        rbmfree(&rbh);
+        UNPROTECT(7);
         error("gibbs_sampler_glm: out of memory");
     }
     int nr = p + 1;
@@ -168,29 +185,51 @@ SEXP gibbs_sampler_glm(SEXP y, SEXP X, SEXP pw, SEXP nvar, SEXP perm, SEXP len, 
     SEXP mfrq = PROTECT(allocVector(REALSXP, nm_req));
     int nm = 0;
     fail = glmsumm(REAL(y2), REAL(X2), REAL(pw2), n, p, xs, p, omat, REAL(msic), nlen, family, nm_req, REAL(coef), REAL(mic), REAL(mfrq), &nm);
+    /* Rao-Blackwellised probabilities of the summarised models, over the
+     * nlen * p recorded coordinate visits, and of the never-recorded models */
+    SEXP mrb  = PROTECT(allocVector(REALSXP, nm_req));
+    SEXP unv  = PROTECT(allocVector(REALSXP, 1));
+    if (!fail)
+        fail = rbmodp(&rbm, (double) nlen * p, REAL(coef), nr, nm, omat, nlen, p, REAL(mrb), REAL(unv));
+    /* RB-split estimate of the never-recorded probability (NULL when not asked) */
+    SEXP unvs = PROTECT(dosplit ? allocVector(REALSXP, 1) : R_NilValue);
+    if (!fail && dosplit)
+        fail = rbsplit(&rbm, &rbh, omat, nlen, p, REAL(unvs));
     R_Free(omat);
     R_Free(xs);
+    rbmfree(&rbm);
+    rbmfree(&rbh);
     if (fail)
     {
-        UNPROTECT(8);
+        UNPROTECT(13);
         error("gibbs_sampler_glm: out of memory or numerical failure");
     }
 
-    SEXP out = PROTECT(allocVector(VECSXP, 5));
+    SEXP out = PROTECT(allocVector(VECSXP, 10));
     SET_VECTOR_ELT(out, 0, coef);
     SET_VECTOR_ELT(out, 1, mic);
     SET_VECTOR_ELT(out, 2, mfrq);
     SET_VECTOR_ELT(out, 3, msic);
     SET_VECTOR_ELT(out, 4, vprob);
-    SEXP nms = PROTECT(allocVector(STRSXP, 5));
+    SET_VECTOR_ELT(out, 5, vrb);
+    SET_VECTOR_ELT(out, 6, mrb);
+    SET_VECTOR_ELT(out, 7, unv);
+    SET_VECTOR_ELT(out, 8, unvs);
+    SEXP nms = PROTECT(allocVector(STRSXP, 10));
     SET_STRING_ELT(nms, 0, mkChar("coef"));
     SET_STRING_ELT(nms, 1, mkChar("model.ic"));
     SET_STRING_ELT(nms, 2, mkChar("model.freq"));
     SET_STRING_ELT(nms, 3, mkChar("ic.trace"));
     SET_STRING_ELT(nms, 4, mkChar("v.prob"));
+    SET_STRING_ELT(nms, 5, mkChar("v.prob.rb"));
+    SET_STRING_ELT(nms, 6, mkChar("model.prob.rb"));
+    SET_STRING_ELT(nms, 7, mkChar("rb.unvisited"));
+    SET_STRING_ELT(nms, 8, mkChar("rb.unvisited.split"));
+    SET_VECTOR_ELT(out, 9, msz);
+    SET_STRING_ELT(nms, 9, mkChar("size.trace"));
     setAttrib(out, R_NamesSymbol, nms);
 
-    UNPROTECT(10);
+    UNPROTECT(15);
     return out;
 }
 
@@ -240,7 +279,7 @@ SEXP cox_ibgs_glm(SEXP y, SEXP st, SEXP X, SEXP pw, SEXP niter, SEXP H, SEXP kap
         error("cox_ibgs_glm: out of memory or numerical failure");
     }
 
-    int nm_req = summnm(REAL(msic), lenf, asInteger(nmod));
+    int nm_req = summnmpat(omat, REAL(msic), lenf, ps, asInteger(nmod));
     if (nm_req < 0)
     {
         R_Free(omat);
@@ -283,9 +322,10 @@ SEXP cox_ibgs_glm(SEXP y, SEXP st, SEXP X, SEXP pw, SEXP niter, SEXP H, SEXP kap
 
 /* ------------------------------------------------------------------ */
 /* .Call: the standalone (non-block) Cox Gibbs sampler + summary.      */
-/*   Returns list(coef, model.ic, model.freq, ic.trace, v.prob).       */
+/*   Returns list(coef, model.ic, model.freq, ic.trace, v.prob,        */
+/*   v.prob.rb, model.prob.rb, rb.unvisited, size.trace).              */
 /* ------------------------------------------------------------------ */
-SEXP cox_gibbs_glm(SEXP y, SEXP st, SEXP X, SEXP pw, SEXP nvar, SEXP perm, SEXP len, SEXP k, SEXP gam, SEXP info, SEXP nmod)
+SEXP cox_gibbs_glm(SEXP y, SEXP st, SEXP X, SEXP pw, SEXP nvar, SEXP perm, SEXP len, SEXP k, SEXP gam, SEXP info, SEXP nmod, SEXP exch)
 {
     int n = nrows(X), p = ncols(X), nlen = asInteger(len);
     SEXP y2 = PROTECT(coerceVector(y, REALSXP));
@@ -298,24 +338,32 @@ SEXP cox_gibbs_glm(SEXP y, SEXP st, SEXP X, SEXP pw, SEXP nvar, SEXP perm, SEXP 
     for (int j = 0; j < p; j++) xs[j] = j;
     SEXP msic  = PROTECT(allocVector(REALSXP, nlen));
     SEXP vprob = PROTECT(allocVector(REALSXP, p));
+    SEXP vrb   = PROTECT(allocVector(REALSXP, p));
+    SEXP msz   = PROTECT(allocVector(INTSXP, nlen));
+    rbmt rbm;
+    rbminit(&rbm);
 
     GetRNGstate();
-    int fail = coxgbsam(REAL(y2), INTEGER(st2), REAL(X2), REAL(pw2), n, p, asInteger(nvar), asLogical(perm), nlen, asReal(k), asReal(gam), asInteger(info), omat, REAL(msic), REAL(vprob));
+    int fail = coxgbsam(REAL(y2), INTEGER(st2), REAL(X2), REAL(pw2), n, p, asInteger(nvar), asLogical(perm), nlen, asReal(k), asReal(gam), asInteger(info), omat, REAL(msic), REAL(vprob), REAL(vrb), &rbm, asLogical(exch));
     PutRNGstate();
     if (fail)
     {
         R_Free(omat);
         R_Free(xs);
-        UNPROTECT(6);
+        rbmfree(&rbm);
+        UNPROTECT(8);
         error("cox_gibbs_glm: out of memory or numerical failure");
     }
 
-    int nm_req = summnm(REAL(msic), nlen, asInteger(nmod));
+    omsize(omat, nlen, p, INTEGER(msz));
+
+    int nm_req = summnmpat(omat, REAL(msic), nlen, p, asInteger(nmod));
     if (nm_req < 0)
     {
         R_Free(omat);
         R_Free(xs);
-        UNPROTECT(6);
+        rbmfree(&rbm);
+        UNPROTECT(8);
         error("cox_gibbs_glm: out of memory");
     }
     SEXP coef = PROTECT(allocMatrix(REALSXP, p, nm_req));
@@ -323,29 +371,55 @@ SEXP cox_gibbs_glm(SEXP y, SEXP st, SEXP X, SEXP pw, SEXP nvar, SEXP perm, SEXP 
     SEXP mfrq = PROTECT(allocVector(REALSXP, nm_req));
     int nm = 0;
     fail = coxsumm(REAL(y2), INTEGER(st2), REAL(pw2), REAL(X2), n, p, xs, p, omat, REAL(msic), nlen, nm_req, REAL(coef), REAL(mic), REAL(mfrq), &nm);
+    /* Rao-Blackwellised probabilities of the summarised models, over the nlen * p
+     * recorded coordinate visits, and of the never-recorded models.  rbmodp reads
+     * a model from rows 1.. of a coefficient matrix whose row 0 is an intercept,
+     * so the intercept-free Cox matrix is passed with an empty leading row. */
+    SEXP mrb = PROTECT(allocVector(REALSXP, nm_req));
+    SEXP unv = PROTECT(allocVector(REALSXP, 1));
+    if (!fail)
+    {
+        int nr = p + 1;
+        double *cpad = R_Calloc((size_t) nr * (nm > 0 ? nm : 1), double);
+        const double *cptr = REAL(coef);
+        for (int i = 0; i < nm; i++)
+            for (int c = 0; c < p; c++)
+                cpad[(size_t) (c + 1) + (size_t) i * nr] = cptr[(size_t) c + (size_t) i * p];
+        fail = rbmodp(&rbm, (double) nlen * p, cpad, nr, nm, omat, nlen, p, REAL(mrb), REAL(unv));
+        R_Free(cpad);
+    }
     R_Free(omat);
     R_Free(xs);
+    rbmfree(&rbm);
     if (fail)
     {
-        UNPROTECT(9);
+        UNPROTECT(13);
         error("cox_gibbs_glm: out of memory or numerical failure");
     }
 
-    SEXP out = PROTECT(allocVector(VECSXP, 5));
+    SEXP out = PROTECT(allocVector(VECSXP, 9));
     SET_VECTOR_ELT(out, 0, coef);
     SET_VECTOR_ELT(out, 1, mic);
     SET_VECTOR_ELT(out, 2, mfrq);
     SET_VECTOR_ELT(out, 3, msic);
     SET_VECTOR_ELT(out, 4, vprob);
-    SEXP nms = PROTECT(allocVector(STRSXP, 5));
+    SET_VECTOR_ELT(out, 5, msz);
+    SET_VECTOR_ELT(out, 6, vrb);
+    SET_VECTOR_ELT(out, 7, mrb);
+    SET_VECTOR_ELT(out, 8, unv);
+    SEXP nms = PROTECT(allocVector(STRSXP, 9));
     SET_STRING_ELT(nms, 0, mkChar("coef"));
     SET_STRING_ELT(nms, 1, mkChar("model.ic"));
     SET_STRING_ELT(nms, 2, mkChar("model.freq"));
     SET_STRING_ELT(nms, 3, mkChar("ic.trace"));
     SET_STRING_ELT(nms, 4, mkChar("v.prob"));
+    SET_STRING_ELT(nms, 5, mkChar("size.trace"));
+    SET_STRING_ELT(nms, 6, mkChar("v.prob.rb"));
+    SET_STRING_ELT(nms, 7, mkChar("model.prob.rb"));
+    SET_STRING_ELT(nms, 8, mkChar("rb.unvisited"));
     setAttrib(out, R_NamesSymbol, nms);
 
-    UNPROTECT(11);   /* y2, st2, X2, pw2, msic, vprob, coef, mic, mfrq, out, nms */
+    UNPROTECT(15);   /* y2, st2, X2, pw2, msic, vprob, vrb, msz, coef, mic, mfrq, mrb, unv, out, nms */
     return out;
 }
 
@@ -395,7 +469,7 @@ SEXP lme_ibgs_glm(SEXP ys, SEXP Xst, SEXP ist, SEXP niter, SEXP H, SEXP kapp, SE
         error("lme_ibgs_glm: out of memory or numerical failure");
     }
 
-    int nm_req = summnm(REAL(msic), lenf, asInteger(nmod));
+    int nm_req = summnmpat(omat, REAL(msic), lenf, ps, asInteger(nmod));
     if (nm_req < 0)
     {
         R_Free(omat);
@@ -439,7 +513,8 @@ SEXP lme_ibgs_glm(SEXP ys, SEXP Xst, SEXP ist, SEXP niter, SEXP H, SEXP kapp, SE
 
 /* ------------------------------------------------------------------ */
 /* .Call: the standalone (non-block) lme Gibbs sampler + summary.      */
-/*   Returns list(coef, model.ic, model.freq, ic.trace, v.prob).       */
+/*   Returns list(coef, model.ic, model.freq, ic.trace, v.prob,        */
+/*   size.trace, v.prob.rb, model.prob.rb, rb.unvisited).              */
 /* ------------------------------------------------------------------ */
 SEXP lme_gibbs_glm(SEXP ys, SEXP Xst, SEXP ist, SEXP nvar, SEXP perm, SEXP len, SEXP k, SEXP gam, SEXP info, SEXP ldv0, SEXP nmod)
 {
@@ -453,24 +528,32 @@ SEXP lme_gibbs_glm(SEXP ys, SEXP Xst, SEXP ist, SEXP nvar, SEXP perm, SEXP len, 
     for (int j = 0; j < p; j++) xs[j] = j;
     SEXP msic  = PROTECT(allocVector(REALSXP, nlen));
     SEXP vprob = PROTECT(allocVector(REALSXP, p));
+    SEXP vrb   = PROTECT(allocVector(REALSXP, p));
+    SEXP msz   = PROTECT(allocVector(INTSXP, nlen));
+    rbmt rbm;
+    rbminit(&rbm);
 
     GetRNGstate();
-    int fail = lmegbsam(REAL(ys2), REAL(Xst2), REAL(ist2), n, p, asInteger(nvar), asLogical(perm), nlen, asReal(k), asReal(gam), asInteger(info), asReal(ldv0), omat, REAL(msic), REAL(vprob));
+    int fail = lmegbsam(REAL(ys2), REAL(Xst2), REAL(ist2), n, p, asInteger(nvar), asLogical(perm), nlen, asReal(k), asReal(gam), asInteger(info), asReal(ldv0), omat, REAL(msic), REAL(vprob), REAL(vrb), &rbm);
     PutRNGstate();
     if (fail)
     {
         R_Free(omat);
         R_Free(xs);
-        UNPROTECT(5);
+        rbmfree(&rbm);
+        UNPROTECT(7);
         error("lme_gibbs_glm: out of memory or numerical failure");
     }
 
-    int nm_req = summnm(REAL(msic), nlen, asInteger(nmod));
+    omsize(omat, nlen, p, INTEGER(msz));
+
+    int nm_req = summnmpat(omat, REAL(msic), nlen, p, asInteger(nmod));
     if (nm_req < 0)
     {
         R_Free(omat);
         R_Free(xs);
-        UNPROTECT(5);
+        rbmfree(&rbm);
+        UNPROTECT(7);
         error("lme_gibbs_glm: out of memory");
     }
     int nr = p + 1;
@@ -479,29 +562,44 @@ SEXP lme_gibbs_glm(SEXP ys, SEXP Xst, SEXP ist, SEXP nvar, SEXP perm, SEXP len, 
     SEXP mfrq = PROTECT(allocVector(REALSXP, nm_req));
     int nm = 0;
     fail = lmesumm(REAL(ys2), REAL(Xst2), REAL(ist2), n, p, xs, p, omat, REAL(msic), nlen, nm_req, REAL(coef), REAL(mic), REAL(mfrq), &nm);
+    /* Rao-Blackwellised probabilities of the summarised models, over the nlen * p
+     * recorded coordinate visits, and of the never-recorded models */
+    SEXP mrb = PROTECT(allocVector(REALSXP, nm_req));
+    SEXP unv = PROTECT(allocVector(REALSXP, 1));
+    if (!fail)
+        fail = rbmodp(&rbm, (double) nlen * p, REAL(coef), nr, nm, omat, nlen, p, REAL(mrb), REAL(unv));
     R_Free(omat);
     R_Free(xs);
+    rbmfree(&rbm);
     if (fail)
     {
-        UNPROTECT(8);
+        UNPROTECT(12);
         error("lme_gibbs_glm: out of memory or numerical failure");
     }
 
-    SEXP out = PROTECT(allocVector(VECSXP, 5));
+    SEXP out = PROTECT(allocVector(VECSXP, 9));
     SET_VECTOR_ELT(out, 0, coef);
     SET_VECTOR_ELT(out, 1, mic);
     SET_VECTOR_ELT(out, 2, mfrq);
     SET_VECTOR_ELT(out, 3, msic);
     SET_VECTOR_ELT(out, 4, vprob);
-    SEXP nms = PROTECT(allocVector(STRSXP, 5));
+    SET_VECTOR_ELT(out, 5, msz);
+    SET_VECTOR_ELT(out, 6, vrb);
+    SET_VECTOR_ELT(out, 7, mrb);
+    SET_VECTOR_ELT(out, 8, unv);
+    SEXP nms = PROTECT(allocVector(STRSXP, 9));
     SET_STRING_ELT(nms, 0, mkChar("coef"));
     SET_STRING_ELT(nms, 1, mkChar("model.ic"));
     SET_STRING_ELT(nms, 2, mkChar("model.freq"));
     SET_STRING_ELT(nms, 3, mkChar("ic.trace"));
     SET_STRING_ELT(nms, 4, mkChar("v.prob"));
+    SET_STRING_ELT(nms, 5, mkChar("size.trace"));
+    SET_STRING_ELT(nms, 6, mkChar("v.prob.rb"));
+    SET_STRING_ELT(nms, 7, mkChar("model.prob.rb"));
+    SET_STRING_ELT(nms, 8, mkChar("rb.unvisited"));
     setAttrib(out, R_NamesSymbol, nms);
 
-    UNPROTECT(10);
+    UNPROTECT(14);   /* ys2, Xst2, ist2, msic, vprob, vrb, msz, coef, mic, mfrq, mrb, unv, out, nms */
     return out;
 }
 

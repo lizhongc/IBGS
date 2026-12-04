@@ -64,9 +64,22 @@
     lv    <- levels(group)
     gidx  <- lapply(lv, function(l) which(group == l))
     gsz   <- lengths(gidx)
-    # estimate lambda once: from the full model if it is estimable (p < n),
-    # otherwise from the intercept-only (null) model.
-    Dref  <- if (ncol(x) <= n - 2L) cbind(1, x) else matrix(1, n, 1)
+    # estimate lambda once, by REML from a reference design: the full model when
+    # it is estimable (p <= n - 2) and leaves the random intercept identifiable,
+    # otherwise the intercept-only (null) model.  The full design is reduced to a
+    # linearly independent set of columns (pivoted QR), since REML needs a
+    # full-rank design.  If the group indicators lie in its column space -- e.g.
+    # more group-level predictors than groups -- the fixed effects absorb every
+    # between-group difference, lambda is not identified (the REML objective is
+    # flat), and the null model is used instead.
+    Dref <- matrix(1, n, 1)
+    if (ncol(x) <= n - 2L) {
+      D  <- cbind(1, x)
+      qd <- qr(D)
+      D  <- D[, qd$pivot[seq_len(qd$rank)], drop = FALSE]
+      if (qr(cbind(D, stats::model.matrix(~ group - 1)))$rank > ncol(D))
+        Dref <- D
+    }
     est   <- .lme.reml(y, Dref, gidx, gsz, n)
     lam   <- est$lambda
     ystar <- .ri.whiten(y, lam, gidx, gsz)[, 1]

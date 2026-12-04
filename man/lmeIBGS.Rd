@@ -18,7 +18,7 @@ lmeIBGS(
   n.draws = 250,
   inv.temp = 0.5,
   ebic.gamma = 1,
-  criterion = c("AIC", "BIC", "AICc", "exBIC"),
+  criterion = c("SIC", "AIC", "BIC", "AICc", "exBIC"),
   n.cores = 1L,
   cor.check = NULL
 )
@@ -29,7 +29,10 @@ lmeIBGS(
 \item{x}{the fixed-effect predictors}
 
 \item{group}{a grouping factor (length \code{nrow(x)}) for a random
-intercept}
+intercept.  Its variance ratio is estimated once by REML, from the full model
+when \code{ncol(x) <= nrow(x) - 2} and the random intercept is identifiable
+there (linearly dependent columns are dropped first), otherwise from the
+intercept-only model; the fixed-effect search then holds it fixed.}
 
 \item{Z}{a random-effects design matrix (general random part)}
 
@@ -46,7 +49,7 @@ used with \code{Z}}
 
 \item{n.keep}{the number of selected predictors in the first step, default 20}
 
-\item{threshold}{the threshold to select the important predictors, default 0.9}
+\item{threshold}{the threshold to select the important predictors, default 0.9. Between refinement iterations the predictors whose inclusion probability in the combined chain exceeds it form the important set, which is kept in every block fit of the next screen; if none exceeds it, only the most probable one is kept.}
 
 \item{permute}{the coordinate visiting order within each Gibbs sweep.
 \code{TRUE} (default) draws a fresh random permutation each sweep, so every
@@ -64,7 +67,9 @@ supplied value is held in \code{[max(0, 1 - log(n)/(2 log(p))), 1]}: a
 smaller value is raised to that floor and a larger one lowered to 1, with a
 message reporting the change.}
 
-\item{criterion}{the model selection criterion: AIC, BIC, AICc or exBIC}
+\item{criterion}{the model selection criterion: SIC (the default), AIC, BIC, AICc or exBIC
+(the criterion of abess, Zhu et al., 2020: \code{-2 logLik + m log(p) log(log(n))}
+for a model with \code{m} predictors)}
 
 \item{n.cores}{the number of OpenMP threads for the block screening
 (0 = use all available cores), default is 1 (serial)}

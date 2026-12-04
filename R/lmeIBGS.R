@@ -42,7 +42,7 @@
 #   ebic.gamma the parameter for extended BIC, default is 1.  Held at the
 #              consistency floor: a value below max(0, 1 - log(n)/(2*log(p))) is
 #              raised to it and a value above 1 is lowered (Chen & Chen, 2012)
-#   criterion  the model selection criterion: AIC, BIC, AICc or exBIC
+#   criterion  the model selection criterion: SIC (the default), AIC, BIC, AICc or exBIC
 #   n.cores    the number of OpenMP threads for the block screening
 #              (0 = use all available cores), default is 1 (serial)
 #   cor.check optional correlation threshold; NULL (default) skips the
@@ -63,10 +63,10 @@ lmeIBGS <- function(y, x, group = NULL, Z = NULL, varcomp = NULL, V = NULL,
                     n.refine = 3, n.models = 10, block.size = 30, n.keep = 20,
                     threshold = 0.9, permute = TRUE, n.draws = 250,
                     inv.temp = 0.5, ebic.gamma = 1,
-                    criterion = c("AIC", "BIC", "AICc", "exBIC"), n.cores = 1L,
+                    criterion = c("SIC", "AIC", "BIC", "AICc", "exBIC"), n.cores = 1L,
                     cor.check = NULL){
   criterion <- match.arg(criterion)
-  info.code <- match(criterion, c("AIC", "BIC", "AICc", "exBIC")) - 1L
+  info.code <- match(criterion, c("AIC", "BIC", "AICc", "exBIC", "SIC")) - 1L
 
   x <- as.matrix(x)
   p <- ncol(x)

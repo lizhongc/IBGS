@@ -67,6 +67,16 @@ double rngunif(rngt *);
  * workspace at capt * GBQMAX doubles instead of capt^2. */
 #define GBQMAX 64
 
+/* Size of the gaussian Gram row cache.  The pool holds every row (no row is ever
+ * recomputed) while that fits in GPOOLMB megabytes, i.e. up to capt of about
+ * 8000; beyond that it holds as many rows as fit in GPOOLMB, and never fewer than
+ * the largest fittable model (n coefficients) plus GSPARE rows of predictors that
+ * have left the model.  A noisy chain brings many distinct predictors in and out,
+ * and each row costs O(n * capt) to recompute, so the pool is sized by memory
+ * rather than by the model size. */
+#define GSPARE  256
+#define GPOOLMB 512
+
 /* ============================================================================
  * Shared kernels (implemented in glm.c).
  * ========================================================================== */
@@ -74,8 +84,10 @@ double rngunif(rngt *);
 /*
  * Solve the symmetric positive-definite system A x = b by Cholesky (A is q x q
  * row-major; only the lower triangle is read and is overwritten by its factor).
- * Returns 1 if a pivot is non-positive (the matrix is singular / the model has
- * collinear columns), else 0.  Shared with the single-model refit in
+ * Returns 1 if the factorisation fails or a squared pivot is at most CHOL_RTOL
+ * times its diagonal entry (one minus the R^2 of that column on the earlier ones,
+ * a scale-free test: the model has collinear columns), else 0.  Shared with the
+ * single-model refit in
  * glm.c (glmcoef) for the gaussian OLS solve.
  */
 int cholsolv(double *, const double *, double *, int);
@@ -85,7 +97,7 @@ int cholsolv(double *, const double *, double *, int);
  *   npar  : number of estimated parameters (coefficients + dispersion for
  *           gaussian; coefficients only for binomial/poisson)
  *   npred : number of predictors excluding the intercept (for exBIC)
- * info codes: 0 = AIC, 1 = BIC, 2 = AICc, 3 = exBIC.
+ * info codes: 0 = AIC, 1 = BIC, 2 = AICc, 3 = exBIC, 4 = SIC (abess).
  */
 double icval(double, int, int, int, int, double, int);
 
@@ -100,8 +112,13 @@ double icval(double, int, int, int, int, double, int);
  * unweighted fit).  For the binomial family y may be a fraction (proportion of
  * successes) with pw the number of trials.  On success writes -2*logLik
  * (matching R's glm() scale, i.e. AIC = dev2 + 2*npar) to *dev2 and returns 0;
- * returns 1 on failure (singular weighted normal equations or non-convergence).
- * family must be FAM_BINOMIAL or FAM_POISSON.
+ * returns 1 if the weighted normal equations are singular, and 2 if a full fit
+ * (maxit > 1) has not converged after maxit steps (*dev2 and bout then hold the
+ * last iterate).  A full fit halves any step that raises the deviance.  maxit == 1
+ * never returns 2.  With sepstop != 0 a full fit stops and returns 3 as soon as a
+ * fitted mean reaches the clamp (the fit separates the data; the sampler rejects
+ * such models); sepstop = 0 fits on as before.  family must be FAM_BINOMIAL or
+ * FAM_POISSON.
  *
  * Warm start: if b0 != NULL (length q) the linear predictor is initialised to
  * eta = D b0 instead of the family default, which lets a fit started from a
@@ -131,7 +148,7 @@ double icval(double, int, int, int, int, double, int);
  *   Dpack : at least n*q        doubles  (active columns gathered contiguously)
  *   Dw    : at least n*q        doubles  (sqrt(w)-scaled design for the BLAS syrk)
  */
-int glmirls(int, const double *, const double *, const double *, const int *, int, int, int, double *, double *, double *, double *, double *, const double *, double *, const double *);
+int glmirls(int, const double *, const double *, const double *, const int *, int, int, int, double *, double *, double *, double *, double *, const double *, double *, const double *, int);
 
 /*
  * Gaussian OLS residual sum of squares of the active columns, via a Cholesky on
@@ -165,6 +182,26 @@ double rsschol(const double *, const double *, int, const int *, int, double, do
 double coxicval(double, int, int, int, double, int);
 
 /*
+ * Untied fast path of coxfit, built once per chain from the time order (all
+ * positions below are positions in that descending-time order).  Valid only when
+ * no time carries two or more events: every Efron term then has one death, and
+ * the information is X' diag(c) X - M'M, with c_j = r_j w_j sum_{events e whose
+ * risk set holds j} w_e / S_e and M the event-wise risk-set means (scaled by
+ * sqrt(w_e)); two dsyrk calls form it instead of the O(n q^2) running sweep.
+ */
+typedef struct cxfst {
+    int     nev;         /* number of events                                        */
+    int     zcap;        /* column capacity of Z and M (fast path needs q <= zcap)  */
+    const int *gend;     /* n: position of the last observation sharing this time   */
+    const int *evp;      /* nev: positions of the events                            */
+    double *wro;         /* n: w r at each position                                 */
+    double *cum;         /* n: running risk-set sum S at each position              */
+    double *cvec;        /* n: c accumulation, then sqrt(c) at each position        */
+    double *Z;           /* n x zcap: sqrt(c) * X, positions in time order          */
+    double *M;           /* nev x zcap: sqrt(w_e) * risk-set mean at each event     */
+} cxfst;
+
+/*
  * Fit a Cox model by Newton-Raphson on the Efron partial log-likelihood.
  *
  * Dfull is the n x P design (column-major) of the candidate predictors -- there
@@ -178,6 +215,9 @@ double coxicval(double, int, int, int, double, int);
  * order  : observation indices sorted by time DESCENDING (length n).  The caller
  *          computes this once per run and reuses it across all candidate fits so
  *          the risk-set sweep is a single linear pass.
+ * maxit  : Newton iteration cap: COX_MAXIT (cox.c) fits to convergence; 1 gives
+ *          the one-step score, one Newton step from b0 with *m2pll evaluated
+ *          exactly at the stepped coefficients (never below the converged value).
  *
  * On success writes -2*partial-logLik to *m2pll and returns 0; returns 1 on a
  * singular Hessian (collinear model) or non-convergence, so the caller rejects
@@ -191,8 +231,11 @@ double coxicval(double, int, int, int, double, int);
  * Scratch buffers supplied by the caller (reused across fits):
  *   wq : at least 3*q*q + 7*q  doubles
  *   wn : at least 2*n          doubles
+ *
+ * fs : the untied fast path (see cxfst), or NULL for the general Efron sweep.
+ *      Used only when q <= fs->zcap.
  */
-int coxfit(const double *, const int *, const double *, const double *, const int *, int, int, const int *, double *, double *, double *, const double *, double *);
+int coxfit(const double *, const int *, const double *, const double *, const int *, int, int, const int *, int, double *, double *, double *, const double *, double *, const struct cxfst *);
 
 /* ============================================================================
  * Per-thread sampler workspaces.
@@ -215,7 +258,17 @@ typedef struct {
     int    *inc;         /* inclusion indicator scratch                  */
     int    *active;      /* active-column list scratch                   */
     int    *ord;         /* per-sweep random visit order (Fisher-Yates)  */
-    double *G, *Gy, *Sbuf, *bbuf;                /* gaussian Gram path */
+    /* gaussian Gram path.  The Gram matrix G = M'WM is never formed in full: row a
+     * is computed into one of the Gnslot rows of Gpool the first time the sampler
+     * needs it, Grow[a] points at it (NULL while not resident), Gdg holds diag(G),
+     * Gown[s] is the column whose row occupies pool row s (-1 if free) and Gstamp[s]
+     * when that row was computed, so the oldest row of an excluded column is reused.
+     * Sbuf is sized for the largest fittable model, min(capt, n) coefficients. */
+    double *Gpool, *Gdg, *Gy, *Sbuf, *bbuf;
+    double **Grow;
+    int    *Gown;
+    long   *Gstamp;
+    int     Gnslot;
     double *D, *wq, *wn, *bfull, *b0, *bprop;   /* GLM IRLS path      */
     double *Dpack, *Dw;  /* GLM IRLS: packed active design + sqrt(w)-scaled copy */
     /* GLM IRLS addition proposals: the first Newton step's u = w*z and sqrt(w),
@@ -272,11 +325,30 @@ typedef struct {
     double *wq, *wn, *bfull, *b0, *bprop;  /* per-fit scratch */
     double *fr, *Xb;     /* screening: block freqs / gathered block design */
     tit    *pairs;       /* time-sort scratch */
+    uint64_t *hkey;      /* model cache: primary hash of the model (0 = empty slot) */
+    uint32_t *hchk;      /* model cache: independent check hash                     */
+    int    *hok;         /* model cache: fit status of the model                    */
+    double *hic;         /* model cache: criterion of the model                     */
+    int     zcap;        /* fast-path column capacity (largest model size)      */
+    int    *gend, *evp;  /* fast path: group ends / event positions (see cxfst) */
+    double *wro, *cum, *cvec, *Z, *M;  /* fast-path scratch (see cxfst)        */
+    /* one-step addition scoring from the current model (coxstepb / coxstep1):
+     * its quantities at the current coefficients, kept until a move is accepted */
+    int    *cact;        /* zcap: the current model's active columns            */
+    double *etac;        /* n: the current model's linear predictor             */
+    double *etas, *rc;   /* n: scratch linear predictor and exp()               */
+    double *wroc, *cumc, *cvecc;  /* n: w r, risk-set sums, sqrt(c) (see cxfst)  */
+    double *Zc, *Mc;     /* n x zcap: Z and M panels of the current model       */
+    double *Ic;          /* zcap x zcap: Cholesky factor of its information     */
+    double *Uc, *ac;     /* zcap: its score U and I^{-1} U                      */
+    double *zj, *mj;     /* n: the candidate column's Z and M entries           */
+    double *tj, *ij;     /* zcap: I^{-1} I_Aj and the cross-information I_Aj    */
 } cxwst;
 
 /* Allocate (R_Calloc, main thread) / free a Cox workspace for up to capt
- * predictors over n rows.  On out of memory R_Calloc raises an R error. */
-int  cxwsallc(cxwst *, int, int);
+ * predictors over n rows, with fast-path buffers for models of up to zcap
+ * predictors.  On out of memory R_Calloc raises an R error. */
+int  cxwsallc(cxwst *, int, int, int);
 void cxwsfree(cxwst *);
 
 /*
@@ -301,6 +373,46 @@ int  lmewsallc(lmewst *, int, int);
 void lmewsfree(lmewst *);
 
 /* ============================================================================
+ * Rao-Blackwellised model probabilities (glm.c).
+ * ========================================================================== */
+
+/*
+ * Accumulator of Rao-Blackwell model masses.  A model is identified by its key,
+ * the XOR of one fixed 64-bit key per included coordinate (zkey), so a single
+ * flip changes the key by one XOR.  At each recorded coordinate visit the
+ * sampler adds the full conditional P(gamma_j = 1 | gamma_-j) to the model with
+ * j in and its complement to the model with j out; dividing by the number of
+ * visits gives an unbiased estimate of every model's probability.  Open
+ * addressing with linear probing; the table doubles at half load up to RBM_MAXSLOT
+ * slots, after which full is set and the masses are no longer valid.  Slots
+ * come from R_Calloc (main thread only).
+ */
+typedef struct {
+    uint64_t *key;        /* model key of each slot */
+    double *mass;         /* accumulated mass of each slot */
+    unsigned char *used;  /* 1 if the slot holds a key */
+    size_t size;          /* number of slots, a power of two (0 = not allocated) */
+    size_t nkey;          /* number of occupied slots */
+    int full;             /* 1 = capacity reached: masses invalid */
+} rbmt;
+
+uint64_t zkey(int);
+void rbminit(rbmt *);
+void rbmadd(rbmt *, uint64_t, double);
+double rbmget(const rbmt *, uint64_t);
+void rbmfree(rbmt *);
+int rbmodp(const rbmt *, double, const double *, int, int, const int *, int, int, double *, double *);
+int rbsplit(const rbmt *, const rbmt *, const int *, int, int, double *);
+
+/*
+ * Full conditional P(gamma_j = 1 | gamma_-j) at one coordinate visit (glm.c),
+ * from the current model's criterion curic and the proposal's score propic;
+ * drop = 1 means j is in the current model, ok = 0 that the proposal could not
+ * be fitted.  Shared by the GLM and Cox samplers for the Rao-Blackwell terms.
+ */
+double condin(double, double, int, int, double);
+
+/* ============================================================================
  * Metropolis-within-Gibbs samplers (one step runner per family).
  * ========================================================================== */
 
@@ -321,16 +433,23 @@ void lmewsfree(lmewst *);
  *   omat : int[len * (1+p1+p2)] column-major indicator matrix
  *          ([intercept | x1 | x2]).
  *   ofrq : double[p1] marginal inclusion probability of the x1 block.
+ *   orb  : double[p1] Rao-Blackwellised inclusion probability of the x1 block:
+ *          the full conditional P(gamma_j = 1 | gamma_-j) averaged over the
+ *          recorded visits to coordinate j.
  *   oic  : double[len] information criterion of each recorded sample.
+ *   rbm  : Rao-Blackwell model-mass accumulator (see rbmt), initialised by the
+ *          caller with rbminit; receives len * p1 visits in total.
+ *   rbh  : second accumulator for the RB-split estimate (rbsplit): receives the
+ *          visits of the last len - len/2 recorded sweeps only; used only with rbm.
  *
  * nvars caps the number of selected predictors (proposals that would exceed it
  * are rejected); pass p1 + p2 to disable the cap.
  *
  * family codes: 0 = gaussian (OLS), 1 = binomial, 2 = poisson (both IRLS).
- * info codes:   0 = AIC, 1 = BIC, 2 = AICc, 3 = exBIC.
+ * info codes:   0 = AIC, 1 = BIC, 2 = AICc, 3 = exBIC, 4 = SIC.
  * Returns 0 on success, 1 on allocation failure.
  */
-int rungibbs(const double *, const double *, const double *, int, int, int, const int *, int, int, double, double, int, int, int, int, rngt *, int *, double *, double *, gbwst *);
+int rungibbs(const double *, const double *, const double *, int, int, int, const int *, int, int, double, double, int, int, int, int, rngt *, int *, double *, double *, double *, rbmt *, rbmt *, gbwst *, int);
 
 /*
  * The Cox Metropolis-within-Gibbs sampler (cox.c).  The Cox parallel of
@@ -353,15 +472,26 @@ int rungibbs(const double *, const double *, const double *, int, int, int, cons
  *          the matrix layout matches the GLM sampler's (the R summary code
  *          ignores it for Cox, which has no intercept coefficient).
  *   ofrq : double[p1] marginal inclusion probability of the x1 block.
+ *   orb  : double[p1] Rao-Blackwellised inclusion probability of the x1 block:
+ *          the full conditional P(gamma_j = 1 | gamma_-j) from the first-stage
+ *          scores, averaged over the recorded visits to coordinate j.
  *   oic  : double[len] information criterion of each recorded sample.
+ *   rbm  : Rao-Blackwell model-mass accumulator (see rbmt), initialised by the
+ *          caller with rbminit; receives len * p1 visits in total.
+ *
+ * Additions are scored by one Newton step from the current fit (removals and
+ * accepted additions are fitted to convergence); exch = 1 adds the second stage
+ * of delayed acceptance, which makes the chain exact for the criterion target.
+ * exch = 1 allocates with R_Calloc, so it is for the main thread only.
  *
  * nvars caps the number of selected predictors (proposals exceeding it are
  * rejected); pass p1 + p2 to disable the cap.
  *
- * info codes: 0 = AIC, 1 = BIC, 2 = AICc, 3 = exBIC.  p0 is the candidate-pool
- * size used by exBIC.  Returns 0 on success, 1 on allocation failure.
+ * info codes: 0 = AIC, 1 = BIC, 2 = AICc, 3 = exBIC, 4 = SIC.  p0 is the
+ * candidate-pool size used by exBIC and SIC.  Returns 0 on success, 1 on
+ * allocation failure.
  */
-int runcoxgb(const double *, const int *, const double *, const double *, int, int, int, const int *, int, int, double, double, int, int, int, rngt *, int *, double *, double *, cxwst *);
+int runcoxgb(const double *, const int *, const double *, const double *, int, int, int, const int *, int, int, double, double, int, int, int, rngt *, int *, double *, double *, double *, rbmt *, cxwst *, int);
 
 /*
  * The linear-mixed-model fixed-effect Metropolis-within-Gibbs sampler
@@ -382,14 +512,19 @@ int runcoxgb(const double *, const int *, const double *, const double *, int, i
  *   omat : int[len * (1 + p1+p2)] column-major indicator matrix
  *          ([intercept | x1 | x2]); the leading column is recorded as 1.
  *   ofrq : double[p1] marginal inclusion probability of the x1 block.
+ *   orb  : double[p1] Rao-Blackwellised inclusion probability of the x1 block
+ *          (the full conditional averaged over the recorded visits; exact, since
+ *          every score is an exact fit).
  *   oic  : double[len] information criterion of each recorded sample.
+ *   rbm  : Rao-Blackwell model-mass accumulator (see rbmt), initialised by the
+ *          caller with rbminit.
  *
  * ldv0 = log|V0| (constant across models; added to the criterion for
  * reporting).  nvars caps the number of selected predictors.  info codes:
- * 0 = AIC, 1 = BIC, 2 = AICc, 3 = exBIC.  Returns 0 on success, 1 on allocation
- * failure.
+ * 0 = AIC, 1 = BIC, 2 = AICc, 3 = exBIC, 4 = SIC.  Returns 0 on success, 1 on
+ * allocation failure.
  */
-int runlmegb(const double *, const double *, const double *, int, int, int, const int *, int, int, double, double, int, int, double, int, rngt *, int *, double *, double *, lmewst *);
+int runlmegb(const double *, const double *, const double *, int, int, int, const int *, int, int, double, double, int, int, double, int, rngt *, int *, double *, double *, double *, rbmt *, lmewst *);
 
 /* ============================================================================
  * Shared search scratch: types, helpers, and the per-search workspace used by
@@ -425,15 +560,34 @@ void gathcols(const double *, int, const int *, int, double *);
  * ========================================================================== */
 
 /* Number of models to keep = min(n_req, #distinct criterion values in oic).
- * Lets the wrapper allocate the summary outputs at the exact width.  Returns -1
- * on allocation failure. */
+ * Lets the wrapper allocate the summary outputs at the exact width.  Main
+ * thread only (R_Calloc). */
 int summnm(const double *, int, int);
+
+/*
+ * Group the lenf recorded sweeps of the lenf x (1+ps) indicator matrix by model
+ * (inclusion pattern), in ascending order of each model's smallest recorded
+ * criterion (glm.c): gic = that criterion (15 significant digits), gcnt = its
+ * number of sweeps, grep = its first sweep; each array holds lenf entries.
+ * Returns the number of models.  Main thread only (R_Calloc).
+ */
+int patgroups(const int *, const double *, int, int, double *, int *, int *);
+
+/* Size (number of predictors) of each of the len recorded models in the
+ * len x (1 + p) indicator matrix omat; writes sz[0..len-1]. */
+void omsize(const int *, int, int, int *);
 
 /* Tabulate oic[0..lenf-1] into ascending distinct groups: writes the first
  * nm_in groups' distinct value (micic), count (cnt) and a representative sample
- * index (rep, = R's order()/cumsum() pick), and *nm = number written.  Returns
- * 0, or 1 on allocation failure. */
+ * index (rep, = R's order()/cumsum() pick), and *nm = number written.  Main
+ * thread only (R_Calloc).  Returns 0. */
 int summtab(const double *, int, int, double *, int *, int *, int *);
+
+/* GLM summary sizing: min(n_req, #distinct MODELS among the lenf recorded
+ * sweeps), grouping the rows of the indicator matrix omat (lenf x (1+ps)) by
+ * inclusion pattern rather than by criterion value.  Returns -1 on allocation
+ * failure.  glmsumm groups the same way. */
+int summnmpat(const int *, const double *, int, int, int);
 
 /* Per-family summarizers: refit the best nm models from the recorded run and
  * write coef (nr x nm_in, full length: glm/lme nr = p+1 with intercept row 0,
@@ -476,8 +630,8 @@ typedef struct {
 
 /*
  * Allocate / free a search workspace for up to p predictors over n rows.
- * srwsallc returns 0 on success and 1 on any allocation failure (freeing
- * whatever it had taken); inS2 is zero-initialised.
+ * Buffers come from R_Calloc (main thread only; an R error if memory runs
+ * out), so every buffer, inS2 included, is zero-initialised; srwsallc returns 0.
  */
 int  srwsallc(srwst *, int, int);
 void srwsfree(srwst *);
@@ -515,10 +669,13 @@ int ibgsrun(const double *, const double *, const double *, int, int, const int 
  * front):
  *   mbuf   : int   [len * (1 + p)]
  *   sicbuf : double[len]
- *   vpbuf  : double[p]
+ *   vpbuf  : double[p]   inclusion frequencies
+ *   rbbuf  : double[p]   Rao-Blackwellised inclusion probabilities
+ *   rbm    : Rao-Blackwell model-mass accumulator (rbminit by the caller)
+ *   rbh    : second-half accumulator for rbsplit, or NULL to skip it
  * Returns 0 on success, 1 on failure.
  */
-int gibbssam(const double *, const double *, const double *, int, int, int, int, int, double, double, int, int, int *, double *, double *);
+int gibbssam(const double *, const double *, const double *, int, int, int, int, int, double, double, int, int, int *, double *, double *, double *, rbmt *, rbmt *, int);
 
 /*
  * Single-model GLM coefficient refit behind the glm_coef() .Call wrapper.  Builds
@@ -560,9 +717,12 @@ int coxibgrun(const double *, const int *, const double *, const double *, int, 
  *   mbuf   : int   [len * (1 + p)]
  *   sicbuf : double[len]
  *   vpbuf  : double[p]
+ *   rbbuf  : double[p] Rao-Blackwellised inclusion probabilities (or NULL)
+ *   rbm    : Rao-Blackwell model-mass accumulator (rbminit by the caller; or NULL)
+ * exch = 1 adds the second stage of delayed acceptance (exact chain).
  * Returns 0 on success, 1 on failure.
  */
-int coxgbsam(const double *, const int *, const double *, const double *, int, int, int, int, int, double, double, int, int *, double *, double *);
+int coxgbsam(const double *, const int *, const double *, const double *, int, int, int, int, int, double, double, int, int *, double *, double *, double *, rbmt *, int);
 
 /*
  * Single-model Cox coefficient refit behind the cox_coef() .Call wrapper.  Fits
@@ -604,9 +764,10 @@ int lmeibgrun(const double *, const double *, const double *, int, int, const in
 /*
  * Standalone (non-block) lme sampler over all p whitened predictors, capped at
  * nvars.  Writes into caller-provided buffers (mbuf: int[len*(1+p)],
- * sicbuf: double[len], vpbuf: double[p]).  Returns 0 on success, 1 on failure.
+ * sicbuf: double[len], vpbuf: double[p], rbbuf: double[p] or NULL); rbm as in
+ * runlmegb (NULL to skip).  Returns 0 on success, 1 on failure.
  */
-int lmegbsam(const double *, const double *, const double *, int, int, int, int, int, double, double, int, double, int *, double *, double *);
+int lmegbsam(const double *, const double *, const double *, int, int, int, int, int, double, double, int, double, int *, double *, double *, double *, rbmt *);
 
 /*
  * Single-model whitened-OLS coefficient refit behind the lme_coef() .Call

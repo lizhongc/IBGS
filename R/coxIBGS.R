@@ -35,7 +35,8 @@
 #              raised to it and a value above 1 is lowered (Chen & Chen, 2012).
 #              d is the number of events, the effective sample size the Cox
 #              criterion penalises with
-#   criterion  the model selection criterion: AIC, BIC, AICc or exBIC
+#   criterion  the model selection criterion: SIC (the default), AIC, BIC, AICc or exBIC
+#              (-2logPL + m log(p) log(log(d)), d the number of events)
 #   weights    optional prior case weights (length nrow(x)); defaults
 #              to all ones
 #   n.cores    the number of OpenMP threads for the block screening
@@ -57,10 +58,10 @@ coxIBGS <- function(y, status, x, n.refine = 3, n.models = 10,
                                  block.size = 30, n.keep = 20, threshold = 0.9,
                                  permute = TRUE, n.draws = 250, inv.temp = 0.5,
                                  ebic.gamma = 1,
-                                 criterion = c("AIC", "BIC", "AICc", "exBIC"),
+                                 criterion = c("SIC", "AIC", "BIC", "AICc", "exBIC"),
                                  weights = NULL, n.cores = 1L, cor.check = NULL){
   criterion <- match.arg(criterion)
-  info.code <- match(criterion, c("AIC", "BIC", "AICc", "exBIC")) - 1L
+  info.code <- match(criterion, c("AIC", "BIC", "AICc", "exBIC", "SIC")) - 1L
 
   x <- as.matrix(x)
   p <- ncol(x)

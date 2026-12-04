@@ -71,6 +71,15 @@
                          /* matching R's glm() default (glm.control epsilon)    */
 #define MU_EPS     1e-10 /* clamp keeping mu inside (0,1) / (0,inf) so logs and */
                          /* divisions stay finite at the boundary of the range  */
+#define NEARSEP_TOL 1e-3 /* fitted variance factor mu(1-mu) or mu below which a */
+                         /* model counts as near separation (|eta| > ~6.9)      */
+#define CHOL_RTOL  1e-10 /* rank test of every Cholesky: pivot^2 <= CHOL_RTOL *  */
+                         /* diagonal, i.e. 1 - R^2 of a column on the earlier   */
+                         /* ones, marks it collinear (scale-free)               */
+#define IRLS_MAXHALF 30  /* step-halvings per IRLS step before declaring the    */
+                         /* previous coefficients optimal                       */
+#define IRLS_DEVTOL  1e-8 /* relative deviance rise tolerated as rounding before */
+                          /* a step is halved                                    */
 
 /*
  * Solve the symmetric positive-definite system A x = b by Cholesky.
@@ -93,9 +102,11 @@
  * the solution.  FCONE passes the hidden Fortran length of the "U" flag.
  *
  * The factorisation doubles as a rank check: a non-zero info, or any pivot with
- * U[r,r]^2 <= 1e-12, means the active columns are collinear/duplicated, so we
- * return 1 and the caller rejects the model rather than divide by ~0.  The 1e-12
- * pivot floor reproduces the previous hand-rolled solver's singularity guard.
+ * U[r,r]^2 <= CHOL_RTOL * A[r,r], means the active columns are collinear/duplicated,
+ * so we return 1 and the caller rejects the model rather than divide by ~0.
+ * U[r,r]^2 / A[r,r] is one minus the (weighted, uncentred) R^2 of column r on the
+ * columns before it, so the test does not depend on the scale of the columns.  The
+ * diagonal of A is kept in x before dpotrf overwrites A.
  *
  * Equivalent R operation: x <- solve(A, b) for symmetric positive-definite A
  * (chol() followed by forward/back substitution).
@@ -104,10 +115,11 @@
 int cholsolv(double *A, const double *b, double *x, int q)
 {
     int r, info, one = 1;
+    for (r = 0; r < q; r++) x[r] = A[r * q + r];   /* diagonal, for the rank test */
     F77_CALL(dpotrf)("U", &q, A, &q, &info FCONE);
     if (info != 0) return 1;                       /* not PD -> singular model    */
     for (r = 0; r < q; r++)
-        if (A[r * q + r] <= 1e-6) return 1;        /* pivot^2 <= 1e-12: collinear */
+        if (A[r * q + r] * A[r * q + r] <= CHOL_RTOL * x[r]) return 1;   /* collinear */
     for (r = 0; r < q; r++) x[r] = b[r];
     F77_CALL(dpotrs)("U", &q, &one, A, &q, x, &q, &info FCONE);
     return 0;
@@ -190,7 +202,60 @@ static double glmllconst(int family, const double *y, const double *pw, int n)
     return -2.0 * c;
 }
 
-int glmirls(int family, const double *y, const double *pw, const double *Dfull, const int *active, int n, int q, int maxit, double *wq, double *wn, double *Dpack, double *Dw, double *dev2, const double *b0, double *bout, const double *cwz)
+/*
+ * Model-dependent -2*logLik (glmm2ll) at the linear predictor eta.
+ * Inputs: family, response y, prior weights pw, eta (length n).
+ * Output: mu (length n) receives the clamped fitted means -- mu kept inside
+ * [MU_EPS, 1-MU_EPS] for binomial, eta bounded to [-30, 30] and mu >= MU_EPS for
+ * poisson, the same clamps the IRLS weight pass applies.
+ * Returns glmm2ll(mu); the caller adds the data-only constant glmllconst().
+ */
+static double glmdev(int family, const double *y, const double *pw, const double *eta, double *mu, int n)
+{
+    for (int i = 0; i < n; i++)
+    {
+        double e = eta[i];
+        double m;
+        if (family == FAM_BINOMIAL)
+        {
+            m = 1.0 / (1.0 + exp(-e));
+            if (m < MU_EPS)
+                m = MU_EPS;
+            else if (m > 1.0 - MU_EPS)
+                m = 1.0 - MU_EPS;
+        }
+        else
+        {
+            if (e >  30.0) e =  30.0;
+            if (e < -30.0) e = -30.0;
+            m = exp(e);
+            if (m < MU_EPS) m = MU_EPS;
+        }
+        mu[i] = m;
+    }
+    return glmm2ll(family, y, mu, pw, n);
+}
+
+/* Does a binomial/poisson fit separate the data?  mu holds the n clamped fitted means
+ * of a full fit (glmirls leaves them in wn + n).  A mean at the clamp -- binomial
+ * mu <= MU_EPS or >= 1 - MU_EPS, poisson mu <= MU_EPS, i.e. |eta| >= ~23 -- means the
+ * fit has run off to the boundary of the mean space: under (quasi-)separation the MLE
+ * does not exist and the deviance falls towards 0 as the coefficients diverge.
+ * -2logLik is not evaluated correctly beyond the clamp either, so the criterion of
+ * such a model is undefined.  Returns 1 if any mean is at the clamp, else 0. */
+static int sepmu(int family, const double *mu, int n)
+{
+    for (int i = 0; i < n; i++)
+    {
+        if (mu[i] <= MU_EPS)
+            return 1;
+        if (family == FAM_BINOMIAL && mu[i] >= 1.0 - MU_EPS)
+            return 1;
+    }
+    return 0;
+}
+
+int glmirls(int family, const double *y, const double *pw, const double *Dfull, const int *active, int n, int q, int maxit, double *wq, double *wn, double *Dpack, double *Dw, double *dev2, const double *b0, double *bout, const double *cwz, int sepstop)
 {
     double *XtWX    = wq;                  /* q x q */
     double *XtWz    = wq + q * q;          /* q     */
@@ -256,6 +321,26 @@ int glmirls(int family, const double *y, const double *pw, const double *Dfull, 
                 eta[i] = log(y[i] + 0.1);
             }
         }
+    }
+
+    /* Full fits (maxit > 1) are safeguarded like R's glm.fit / survival::coxph:
+     * a Newton step that raises the deviance is halved back towards the previous
+     * coefficients, and a fit that has not converged after maxit steps is reported
+     * as such (return 2) instead of as a fit.  Without this a warm start far from
+     * the optimum -- typical under (quasi-)separation -- can oscillate for maxit
+     * steps and return a deviance hundreds of units above the model's.  devold is
+     * the deviance at the previous coefficients betaold; with a cold start there are
+     * no previous coefficients, so the first step is taken as it stands.  The
+     * one-step proposal score (maxit == 1) is left exactly as before. */
+    int full = (maxit > 1);
+    int hasold = 0;
+    int conv = 0;
+    double devold = 0.0;
+    if (full && b0 != NULL && cwz == NULL)
+    {
+        for (a = 0; a < q; a++) betaold[a] = b0[a];
+        devold = glmdev(family, y, pw, eta, mu, n);
+        hasold = 1;
     }
 
     for (it = 0; it < maxit; it++)
@@ -327,12 +412,54 @@ int glmirls(int family, const double *y, const double *pw, const double *Dfull, 
             for (i = 0; i < n; i++) eta[i] += Da[i] * ba;
         }
 
+        /* Step-halving (full fits only): while the step raises the deviance beyond
+         * rounding, move beta halfway back to betaold.  eta is linear in beta, so it
+         * is recomputed from the halved beta.  If IRLS_MAXHALF halvings never lower
+         * the deviance, no step along the Newton direction improves on betaold, which
+         * is then optimal to working precision: restore it and stop as converged.
+         * A well-behaved fit never enters the loop, so its iterates are unchanged. */
+        double dev = 0.0;
+        if (full)
+        {
+            dev = glmdev(family, y, pw, eta, mu, n);
+            int h = 0;
+            while (hasold && !(dev <= devold + IRLS_DEVTOL * (fabs(devold) + 1.0)) && h < IRLS_MAXHALF)
+            {
+                for (a = 0; a < q; a++) beta[a] = 0.5 * (beta[a] + betaold[a]);
+                for (i = 0; i < n; i++) eta[i] = 0.0;
+                for (a = 0; a < q; a++)
+                {
+                    const double *Da = Dpack + (size_t) a * n;
+                    double ba = beta[a];
+                    for (i = 0; i < n; i++) eta[i] += Da[i] * ba;
+                }
+                dev = glmdev(family, y, pw, eta, mu, n);
+                h++;
+            }
+            /* sepstop: a full fit whose means reach the clamp separates the data
+             * (sepmu); it would only run on to maxit with diverging coefficients,
+             * and the caller rejects it anyway, so stop now and report it (3). */
+            if (sepstop && sepmu(family, mu, n))
+                return 3;
+            if (h == IRLS_MAXHALF)
+            {
+                for (a = 0; a < q; a++) beta[a] = betaold[a];
+                for (i = 0; i < n; i++) eta[i] = 0.0;
+                for (a = 0; a < q; a++)
+                {
+                    const double *Da = Dpack + (size_t) a * n;
+                    double ba = beta[a];
+                    for (i = 0; i < n; i++) eta[i] += Da[i] * ba;
+                }
+                conv = 1;
+                break;
+            }
+        }
+
         /* Convergence test on the coefficient update: stop once the relative
          * change in beta falls below tolerance (small absolute floor for the
-         * near-zero case).  This replaces the per-iteration deviance recompute,
-         * removing an O(n) log pass each iteration.  Skipped on it==0 (no
-         * previous beta); never reached when maxit==1 (the one-step fast
-         * proposal). */
+         * near-zero case).  Skipped on it==0 (no previous beta); never reached
+         * when maxit==1 (the one-step fast proposal). */
         if (it > 0)
         {
             double num = 0.0, den = 0.0;
@@ -342,38 +469,27 @@ int glmirls(int family, const double *y, const double *pw, const double *Dfull, 
                 num += d * d;
                 den += beta[a] * beta[a];
             }
-            if (sqrt(num) < IRLS_TOL * (sqrt(den) + 1e-8)) break;
+            if (sqrt(num) < IRLS_TOL * (sqrt(den) + 1e-8))
+            {
+                conv = 1;
+                break;
+            }
         }
         for (a = 0; a < q; a++) betaold[a] = beta[a];
+        devold = dev;
+        hasold = 1;
     }
 
     /* Recompute the converged means from the final eta (the loop may have exited
      * on the convergence test before refreshing mu) and report the
      * model-dependent part of -2logLik; the caller adds the data-only constant
-     * (glmllconst) before forming the IC. */
-    for (i = 0; i < n; i++)
-    {
-        double e = eta[i], m;
-        if (family == FAM_BINOMIAL)
-        {
-            m = 1.0 / (1.0 + exp(-e));
-            if (m < MU_EPS)
-                m = MU_EPS;
-            else if (m > 1.0 - MU_EPS)
-                m = 1.0 - MU_EPS;
-        }
-        else
-        {
-            if (e >  30.0) e =  30.0;
-            if (e < -30.0) e = -30.0;
-            m = exp(e);
-            if (m < MU_EPS) m = MU_EPS;
-        }
-        mu[i] = m;
-    }
-    *dev2 = glmm2ll(family, y, mu, pw, n);
+     * (glmllconst) before forming the IC.  A full fit that used all maxit steps
+     * without converging still writes its last iterate but returns 2. */
+    *dev2 = glmdev(family, y, pw, eta, mu, n);
     if (bout)
         for (a = 0; a < q; a++) bout[a] = beta[a];
+    if (full && !conv)
+        return 2;
     return 0;
 }
 
@@ -382,7 +498,11 @@ int glmirls(int family, const double *y, const double *pw, const double *Dfull, 
  * differing only in how the model complexity is penalised:
  *   AIC   = -2logLik + 2*npar                          (Akaike)
  *   BIC   = -2logLik + log(n)*npar                     (Schwarz)
- *   AICc  = AIC + 2*npar*(npar+1)/(n-npar-1)           (small-sample AIC)
+ *   AICc  = AIC + 2*npar*(npar+1)/(n-npar-1)           (small-sample AIC;
+ *           +Inf when npar >= n-1, where it is undefined)
+ *   SIC   = -2logLik + npred*log(p0)*log(log(n))       (the special information
+ *           criterion of abess, Zhu et al. 2020 PNAS; for the gaussian family
+ *           it equals their n*log(RSS) form up to a constant shared by all models)
  *   exBIC = BIC + 2*gamma*npred*log(p0)                (extended BIC of Chen &
  *           Chen 2008, which adds a term for the size p0 of the candidate pool
  *           -- essential in ultrahigh dimensions where BIC under-penalises)
@@ -396,8 +516,13 @@ double icval(double m2ll, int npar, int npred, int n, int info, double gamma, in
     {
     case 0: return m2ll + 2.0 * npar;                                        /* AIC   */
     case 1: return m2ll + log((double) n) * npar;                            /* BIC   */
-    case 2: return m2ll + 2.0 * npar + 2.0 * npar * (npar + 1.0) / ((double) n - npar - 1.0); /* AICc */
+    case 2:                                                                  /* AICc  */
+        /* undefined for npar >= n-1 (zero or negative denominator): +Inf, so the
+         * sampler always rejects such a model */
+        if (n - npar - 1 <= 0) return R_PosInf;
+        return m2ll + 2.0 * npar + 2.0 * npar * (npar + 1.0) / ((double) n - npar - 1.0);
     case 3: return m2ll + log((double) n) * npar + 2.0 * gamma * npred * log((double) p0); /* exBIC */
+    case 4: return m2ll + npred * log((double) p0) * log(log((double) n));               /* SIC   */
     default: return m2ll + 2.0 * npar;
     }
 }
@@ -459,19 +584,22 @@ double icval(double m2ll, int npar, int npred, int n, int info, double gamma, in
  * A non-positive Cholesky pivot means the active columns are collinear; we
  * return -1 so the caller rejects the model.  The tiny RSS floor (1e-12) guards
  * log(RSS) below against an exactly-saturated fit.
+ *
+ * Step (1) depends on how G is held: rsschol() reads a full Gram matrix (the lme
+ * sampler), rssrows() the gaussian sampler's row cache; both hand the gathered
+ * system to rsscore(), which does (2) and (3).
  */
-double rsschol(const double *G, const double *Gy, int ptot1, const int *active, int q, double yty, double *Sbuf, double *bbuf)
-{
-    int r, s;
 
-    /* (1) copy the active sub-block S and sub-vector b out of G, Gy */
-    for (r = 0; r < q; r++)
-    {
-        int ar = active[r];
-        bbuf[r] = Gy[ar];
-        for (s = 0; s < q; s++)
-            Sbuf[r * q + s] = G[ar * ptot1 + active[s]];
-    }
+/*
+ * Steps (2)-(3) on a gathered system.  Sbuf holds S (q x q, both triangles) and
+ * is overwritten by its factor; bbuf holds b = Gy[active] and is overwritten by
+ * beta.  The rank test reads S's diagonal from dg[active[r] * dstride], so the
+ * caller passes either a full Gram matrix with dstride = ptot1 + 1 or a vector of
+ * its diagonal with dstride = 1.  Returns RSS (>= 1e-12) or -1 if collinear.
+ */
+static double rsscore(double *Sbuf, double *bbuf, const double *Gy, const int *active, int q, double yty, const double *dg, int dstride)
+{
+    int r;
 
     /* (2) Cholesky-factor S = U'U and solve S beta = b in place (bbuf <- beta).
      *
@@ -484,8 +612,8 @@ double rsschol(const double *G, const double *Gy, int ptot1, const int *active, 
      * minor in info.  dpotrs takes nrhs=1 and overwrites its right-hand side, so
      * bbuf (which already holds b = Gy[active]) comes back holding beta.  FCONE
      * passes the hidden Fortran length of "U".  A non-zero info, or any pivot with
-     * U[r,r]^2 <= 1e-10, marks collinear active columns and we return -1 so the
-     * caller rejects the model; the 1e-10 floor matches the former hand solver.
+     * U[r,r]^2 <= CHOL_RTOL * S[r,r] (scale-free, as in cholsolv), marks collinear
+     * active columns and we return -1 so the caller rejects the model.
      *
      * Equivalent R operation: beta <- solve(S, b) for symmetric positive-definite S.
      * Netlib references: LAPACK dpotrf, dpotrs. */
@@ -493,7 +621,7 @@ double rsschol(const double *G, const double *Gy, int ptot1, const int *active, 
     F77_CALL(dpotrf)("U", &q, Sbuf, &q, &info FCONE);
     if (info != 0) return -1.0;                    /* not PD -> singular model     */
     for (r = 0; r < q; r++)
-        if (Sbuf[r * q + r] <= 1e-5) return -1.0;  /* pivot^2 <= 1e-10: collinear  */
+        if (Sbuf[r * q + r] * Sbuf[r * q + r] <= CHOL_RTOL * dg[(size_t) active[r] * dstride]) return -1.0;   /* collinear */
     F77_CALL(dpotrs)("U", &q, &one, Sbuf, &q, bbuf, &q, &info FCONE);
     /* (3) RSS = y'Wy - beta' M_A'Wy */
     double fdot = 0.0;
@@ -502,12 +630,37 @@ double rsschol(const double *G, const double *Gy, int ptot1, const int *active, 
     return (rss < 1e-12) ? 1e-12 : rss;
 }
 
+/* Gaussian RSS from a full Gram matrix G (ptot1 x ptot1): step (1), then rsscore.
+ * Used by the lme sampler, which keeps its whitened Gram matrix in full. */
+double rsschol(const double *G, const double *Gy, int ptot1, const int *active, int q, double yty, double *Sbuf, double *bbuf)
+{
+    int r, s;
+
+    /* (1) copy the active sub-block S and sub-vector b out of G, Gy */
+    for (r = 0; r < q; r++)
+    {
+        int ar = active[r];
+        bbuf[r] = Gy[ar];
+        for (s = 0; s < q; s++)
+            Sbuf[r * q + s] = G[ar * ptot1 + active[s]];
+    }
+    return rsscore(Sbuf, bbuf, Gy, active, q, yty, G, ptot1 + 1);
+}
+
 /* Per-run context bundling everything modelic() needs for either path. */
 typedef struct {
     int family, info, p0, n, ptot1;
     double gamma;
-    /* gaussian */
-    const double *G, *Gy;
+    /* gaussian: Gram row cache (see gramrow) and cross-products */
+    double **Grow;                /* Grow[a] = row a of G = M'WM, NULL if not computed */
+    double *Gdg;                  /* diag(G), always available */
+    double *Gpool;                /* Gnslot rows of ptot1 doubles */
+    int    *Gown;                 /* column held by each pool row, -1 if free */
+    long   *Gstamp;               /* when each pool row was computed */
+    int    Gnslot;
+    long   Gclock;
+    const int *inc;               /* sampler's inclusion indicators: rows of included columns stay */
+    const double *Gy;
     double yty, sumlogw;
     double *Sbuf, *bbuf;
     /* glm (binomial/poisson) */
@@ -516,6 +669,7 @@ typedef struct {
     double *bfull, *b0, *bprop;   /* warm-start coefficients */
     double m2ll_const;            /* data-only -2logLik constant, precomputed once */
     double *cwz;                  /* shared first-step weights for addition proposals */
+    int    nearsep;               /* current model near separation (set by irlscache) */
     /* glm batched add-scoring (irlsbatch / irlssafe / irlsic) */
     double *Gpan, *Gfac, *Gwb, *Ggd, *Ggv, *Gs2, *Gcj, *GDws, *Getah, *Getac, *Gmuc;
     int    *Gact;                 /* active set the panel was built from */
@@ -524,18 +678,161 @@ typedef struct {
     double *Ufac, *Uw, *Upan, *zsq, *spiv;
 } fitctx;
 
+/*
+ * Row a (design column a of M = [1|X], 0 = intercept) of the weighted Gram matrix
+ * G = M'WM, computed on first use and then kept.
+ *
+ * The sampler reads only G[A,A] and G[A,j] for the current active set A and a
+ * candidate j, plus diag(G): every entry it needs lies in a row of a column that
+ * is in the model, or on the diagonal.  So rows are computed lazily, O(n * ptot1)
+ * each, into a pool of Gnslot rows, instead of forming all of G (O(n * ptot1^2)
+ * time, ptot1^2 memory) up front.  A row stays while its column is in the model
+ * (c->inc); when a pool row is needed the first free one is used, else the
+ * oldest row of a column no longer in the model.  Entry (a, b) is summed exactly as the full build did --
+ * pw[i] * x_lo[i] * x_hi[i] with lo = min(a, b) -- so G is bit-for-bit the same.
+ * Returns the row, or NULL if every pool row holds a column in the model (cannot
+ * happen for a fittable model: the pool holds more rows than coefficients).
+ */
+static const double *gramrow(fitctx *c, int a)
+{
+    if (c->Grow[a])
+        return c->Grow[a];
+
+    int slot = -1;
+    long best = 0;
+    for (int s = 0; s < c->Gnslot; s++)
+    {
+        int b = c->Gown[s];
+        if (b < 0)
+        {
+            slot = s;
+            break;
+        }
+        int held = (b == 0) || c->inc[b - 1];
+        if (!held && (slot < 0 || c->Gstamp[s] < best))
+        {
+            slot = s;
+            best = c->Gstamp[s];
+        }
+    }
+    if (slot < 0)
+        return NULL;
+    if (c->Gown[slot] >= 0)
+        c->Grow[c->Gown[slot]] = NULL;
+
+    int n = c->n;
+    int ptot = c->ptot1 - 1;
+    const double *pw = c->pw;
+    double *row = c->Gpool + (size_t) slot * c->ptot1;
+    if (a == 0)
+    {
+        double sumw = 0.0;
+        for (int i = 0; i < n; i++) sumw += pw[i];
+        row[0] = sumw;
+        for (int b = 0; b < ptot; b++)
+        {
+            if (c->Grow[b + 1])
+            {
+                row[b + 1] = c->Grow[b + 1][0];   /* symmetric copy, as below */
+                continue;
+            }
+            const double *Xb = c->X + (size_t) b * n;
+            double col = 0.0;
+            for (int i = 0; i < n; i++) col += pw[i] * Xb[i];
+            row[b + 1] = col;
+        }
+    }
+    else
+    {
+        const double *Xa = c->X + (size_t) (a - 1) * n;
+        if (c->Grow[0])
+        {
+            row[0] = c->Grow[0][a];
+        }
+        else
+        {
+            double col = 0.0;
+            for (int i = 0; i < n; i++) col += pw[i] * Xa[i];
+            row[0] = col;
+        }
+        for (int b = 0; b < ptot; b++)
+        {
+            /* G is symmetric and every entry is summed the same way, so an entry
+             * already held in another resident row is copied, not recomputed */
+            if (c->Grow[b + 1])
+            {
+                row[b + 1] = c->Grow[b + 1][a];
+                continue;
+            }
+            const double *Xlo = c->X + (size_t) ((b < a - 1) ? b : a - 1) * n;
+            const double *Xhi = c->X + (size_t) ((b < a - 1) ? a - 1 : b) * n;
+            double s = 0.0;
+            for (int i = 0; i < n; i++) s += pw[i] * Xlo[i] * Xhi[i];
+            row[b + 1] = s;
+        }
+    }
+    c->Gown[slot] = a;
+    c->Gstamp[slot] = ++c->Gclock;
+    c->Grow[a] = row;
+    return row;
+}
+
+/*
+ * Gaussian RSS of the active columns from the row cache: step (1) of rsschol,
+ * then rsscore.  Entry (a, b) of S is read from whichever of rows a and b is
+ * resident -- a candidate column's own row is never needed, because every other
+ * active column's row holds its cross-product -- and a row is computed only when
+ * neither is.  A model with more coefficients than observations is singular and
+ * is rejected before gathering (Sbuf holds at most min(ptot1, n) coefficients).
+ */
+static double rssrows(fitctx *c, const int *active, int q)
+{
+    if (q > c->n)
+        return -1.0;
+    double *Sbuf = c->Sbuf;
+    for (int r = 0; r < q; r++)
+    {
+        int ar = active[r];
+        c->bbuf[r] = c->Gy[ar];
+        for (int s = 0; s < q; s++)
+        {
+            int as = active[s];
+            double v;
+            if (r == s)
+                v = c->Gdg[ar];
+            else if (c->Grow[ar])
+                v = c->Grow[ar][as];
+            else if (c->Grow[as])
+                v = c->Grow[as][ar];
+            else
+            {
+                const double *g = gramrow(c, ar);
+                if (!g)
+                    return -1.0;
+                v = g[as];
+            }
+            Sbuf[r * q + s] = v;
+        }
+    }
+    return rsscore(Sbuf, c->bbuf, c->Gy, active, q, c->yty, c->Gdg, 1);
+}
+
 /* Information criterion of the model with the given active column set.
  * active[0] = 0 (intercept); active[r] = (X-column index)+1 for r >= 1.
  * q = number of coefficients.  maxit caps the IRLS iterations of the glm fit
  * (IRLS_MAXIT for a full fit, 1 for the one-step fast proposal; ignored on the
- * gaussian path, which has no iteration).  Sets *ok = 0 if the fit failed.
+ * gaussian path, which has no iteration).  Sets *ok = 0 if the fit failed, or if a
+ * full binomial/poisson fit separates the data (sepmu): such a model has no MLE and
+ * no defined criterion, so the sampler treats it as unfittable.  One-step scores
+ * (maxit == 1) are not tested; an accepted one-step proposal is re-fitted in full
+ * before it is committed, and is rejected there if it separates.
  * cached != 0 uses the shared first-step weights in c->cwz, which is valid only for
  * a one-step fit of the model those weights were built from plus one column. */
 static double modelic(fitctx *c, const int *active, int q, int maxit, int *ok, int cached)
 {
     if (c->family == FAM_GAUSSIAN)
     {
-        double rss = rsschol(c->G, c->Gy, c->ptot1, active, q, c->yty, c->Sbuf, c->bbuf);
+        double rss = rssrows(c, active, q);
         if (rss < 0.0)
         {
             *ok = 0;
@@ -553,12 +850,24 @@ static double modelic(fitctx *c, const int *active, int q, int maxit, int *ok, i
     }
     else
     {
+        /* more coefficients than observations: singular, and beyond the
+         * min(ptot1, n)-coefficient fit buffers -- reject before fitting */
+        if (q > c->n)
+        {
+            *ok = 0;
+            return 0.0;
+        }
         /* warm start from the current model's coefficients (0 for new cols);
          * the design columns are indexed from the shared block design c->D
          * (built once as [1 | X]) -- no per-fit design rebuild. */
         for (int r = 0; r < q; r++) c->b0[r] = c->bfull[active[r]];
         double dev2;
-        if (glmirls(c->family, c->y, c->pw, c->D, active, c->n, q, maxit, c->wq, c->wn, c->Dpack, c->Dw, &dev2, c->b0, c->bprop, cached ? c->cwz : NULL))
+        if (glmirls(c->family, c->y, c->pw, c->D, active, c->n, q, maxit, c->wq, c->wn, c->Dpack, c->Dw, &dev2, c->b0, c->bprop, cached ? c->cwz : NULL, 1))
+        {
+            *ok = 0;
+            return 0.0;
+        }
+        if (maxit > 1 && sepmu(c->family, c->wn + c->n, c->n))
         {
             *ok = 0;
             return 0.0;
@@ -587,6 +896,11 @@ static double modelic(fitctx *c, const int *active, int q, int maxit, int *ok, i
  * poisson eta bound, the left-to-right pw*mueta*mueta/var, and the working response
  * being formed from the UNCLAMPED eta -- so the cached values are bit-for-bit the
  * ones the per-proposal path would have produced.
+ *
+ * It also sets c->nearsep when any fitted variance factor of the current model,
+ * mu(1-mu) or mu, is below NEARSEP_TOL: the model is close to separation, where
+ * the one-step score of an addition understates its gain, so the caller scores
+ * this model's additions by a full fit instead.
  */
 static void irlscache(fitctx *c, const int *active, int q)
 {
@@ -595,6 +909,7 @@ static void irlscache(fitctx *c, const int *active, int q)
     double *cu = c->cwz;
     double *csw = c->cwz + n;
     double *cw = c->cwz + 2 * n;
+    c->nearsep = 0;
 
     for (int i = 0; i < n; i++) eta[i] = 0.0;
     for (int a = 0; a < q; a++)
@@ -626,6 +941,8 @@ static void irlscache(fitctx *c, const int *active, int q)
             mueta = m;
             var   = m;
         }
+        if (var < NEARSEP_TOL)
+            c->nearsep = 1;
         double wi = c->pw[i] * mueta * mueta / var;
         double zi = eta[i] + (c->y[i] - m) / mueta;
         cu[i] = wi * zi;
@@ -738,7 +1055,7 @@ static int irlsbatch(fitctx *c, const int *active, int q)
     if (info != 0)
         return 1;
     for (int r = 0; r < q; r++)
-        if (U[r + r * q] <= 1e-6)
+        if (U[r + r * q] * U[r + r * q] <= CHOL_RTOL * P[r + (size_t) active[r] * ldp])
             return 1;
 
     /*
@@ -885,10 +1202,16 @@ static int addbatch(fitctx *c, const int *active, int q, double *rssw)
     double *P = c->Upan;
     double *w = c->Uw;
 
-    /* S = G[active, active], both triangles, exactly as rsschol gathers it */
+    /* S = G[active, active], both triangles, exactly as rssrows gathers it.  Every
+     * active row is made resident here: the panel below needs them all. */
     for (int r = 0; r < q; r++)
+    {
+        const double *g = gramrow(c, active[r]);
+        if (!g)
+            return 1;
         for (int s = 0; s < q; s++)
-            U[r * q + s] = c->G[active[r] * ptot1 + active[s]];
+            U[r * q + s] = (r == s) ? c->Gdg[active[r]] : g[active[s]];
+    }
 
     /*
      * dpotrf (LAPACK) Cholesky-factors the symmetric positive-definite S = U'U.
@@ -897,9 +1220,9 @@ static int addbatch(fitctx *c, const int *active, int q, double *rssw)
      * dimension q factors S in place (both triangles are populated, so no
      * transpose is needed); U overwrites the upper triangle and a non-positive-
      * definite leading minor is reported in info.  A non-zero info, or a pivot
-     * with U[r,r]^2 <= 1e-10, means the current active columns are collinear;
-     * we return 1 and the caller scores proposals individually instead.  The
-     * tolerance matches rsschol so the two paths agree on what is fittable.
+     * with U[r,r]^2 <= CHOL_RTOL * S[r,r], means the current active columns are
+     * collinear; we return 1 and the caller scores proposals individually instead.
+     * The test matches rsschol so the two paths agree on what is fittable.
      *
      * Equivalent R operation: U <- chol(S).
      * Netlib references: LAPACK dpotrf. */
@@ -908,13 +1231,13 @@ static int addbatch(fitctx *c, const int *active, int q, double *rssw)
     if (info != 0)
         return 1;
     for (int r = 0; r < q; r++)
-        if (U[r * q + r] <= 1e-5)
+        if (U[r * q + r] * U[r * q + r] <= CHOL_RTOL * c->Gdg[active[r]])
             return 1;
 
-    /* panel column c = G[active[c], .] (contiguous), plus Gy[active[c]] last */
+    /* panel column c = G[active[c], .] (a cached row), plus Gy[active[c]] last */
     for (int cc = 0; cc < q; cc++)
     {
-        memcpy(P + (size_t) cc * ldp, c->G + (size_t) active[cc] * ptot1, (size_t) ptot1 * sizeof(double));
+        memcpy(P + (size_t) cc * ldp, c->Grow[active[cc]], (size_t) ptot1 * sizeof(double));
         P[(size_t) cc * ldp + ptot1] = c->Gy[active[cc]];
     }
 
@@ -960,9 +1283,9 @@ static int addbatch(fitctx *c, const int *active, int q, double *rssw)
     /* turn the accumulators into the new pivot s_j^2 and the RSS drop z_j^2 */
     for (int j = 0; j < ptot1; j++)
     {
-        double s2 = c->G[(size_t) j * ptot1 + j] - c->spiv[j];
+        double s2 = c->Gdg[j] - c->spiv[j];
         c->spiv[j] = s2;
-        if (s2 > 1e-10)
+        if (s2 > CHOL_RTOL * c->Gdg[j])
         {
             double z = (c->Gy[j] - c->zsq[j]) / sqrt(s2);
             c->zsq[j] = z * z;
@@ -993,7 +1316,7 @@ static int addbatch(fitctx *c, const int *active, int q, double *rssw)
  */
 static int addsafe(fitctx *c, int j)
 {
-    return c->spiv[j] > 1e-3 * c->G[(size_t) j * c->ptot1 + j];
+    return c->spiv[j] > 1e-3 * c->Gdg[j];
 }
 
 /* Information criterion of the current model plus design column j, read out of the
@@ -1029,7 +1352,12 @@ int gbwsallc(gbwst *ws, int capt, int n, int family)
     ws->fr     = R_Calloc((size_t) capt, double);
     ws->Xb     = R_Calloc((size_t) n * capt, double);
 
-    ws->G = NULL;
+    ws->Gpool = NULL;
+    ws->Gdg = NULL;
+    ws->Grow = NULL;
+    ws->Gown = NULL;
+    ws->Gstamp = NULL;
+    ws->Gnslot = 0;
     ws->Gy = NULL;
     ws->Sbuf = NULL;
     ws->bbuf = NULL;
@@ -1060,12 +1388,26 @@ int gbwsallc(gbwst *ws, int capt, int n, int family)
     ws->zsq = NULL;
     ws->spiv = NULL;
 
+    /* a model with more than n coefficients is singular and is rejected before any
+     * fit buffer is touched, so the per-fit buffers hold qfit = min(capt, n) */
+    int qfit = (capt < n) ? capt : n;
+    if (qfit < 1) qfit = 1;
     if (family == FAM_GAUSSIAN)
     {
         int qcap = (capt < GBQMAX) ? capt : GBQMAX;   /* batch is capped at GBQMAX coefficients */
-        ws->G    = R_Calloc((size_t) capt * capt, double);
+        /* Gram row cache: as many rows as fit in GPOOLMB, at least qfit + GSPARE,
+         * at most capt (see ibgs.h) */
+        long budget = (long) GPOOLMB * 1024L * 1024L / ((long) capt * (long) sizeof(double));
+        long lslot = (budget > qfit + GSPARE) ? budget : qfit + GSPARE;
+        int nslot = (lslot < capt) ? (int) lslot : capt;
+        ws->Gnslot = nslot;
+        ws->Gpool  = R_Calloc((size_t) nslot * capt, double);
+        ws->Gown   = R_Calloc((size_t) nslot, int);
+        ws->Gstamp = R_Calloc((size_t) nslot, long);
+        ws->Grow   = R_Calloc((size_t) capt, double *);
+        ws->Gdg    = R_Calloc((size_t) capt, double);
         ws->Gy   = R_Calloc((size_t) capt, double);
-        ws->Sbuf = R_Calloc((size_t) capt * capt, double);
+        ws->Sbuf = R_Calloc((size_t) qfit * qfit, double);
         ws->bbuf = R_Calloc((size_t) capt, double);
         ws->Ufac = R_Calloc((size_t) qcap * qcap, double);
         ws->Uw   = R_Calloc((size_t) qcap, double);
@@ -1076,10 +1418,10 @@ int gbwsallc(gbwst *ws, int capt, int n, int family)
     else
     {
         ws->D     = R_Calloc((size_t) n * capt, double);
-        ws->wq    = R_Calloc((size_t) capt * capt + 3 * capt, double);
+        ws->wq    = R_Calloc((size_t) qfit * qfit + 3 * qfit, double);
         ws->wn    = R_Calloc((size_t) 5 * n, double);
-        ws->Dpack = R_Calloc((size_t) n * capt, double);
-        ws->Dw    = R_Calloc((size_t) n * capt, double);
+        ws->Dpack = R_Calloc((size_t) n * qfit, double);
+        ws->Dw    = R_Calloc((size_t) n * qfit, double);
         ws->bfull = R_Calloc((size_t) capt, double);
         ws->b0    = R_Calloc((size_t) capt, double);
         ws->bprop = R_Calloc((size_t) capt, double);
@@ -1112,7 +1454,11 @@ void gbwsfree(gbwst *ws)
     R_Free(ws->s0);
     R_Free(ws->fr);
     R_Free(ws->Xb);
-    R_Free(ws->G);
+    R_Free(ws->Gpool);
+    R_Free(ws->Gdg);
+    R_Free(ws->Grow);
+    R_Free(ws->Gown);
+    R_Free(ws->Gstamp);
     R_Free(ws->Gy);
     R_Free(ws->Sbuf);
     R_Free(ws->bbuf);
@@ -1144,6 +1490,270 @@ void gbwsfree(gbwst *ws)
     R_Free(ws->spiv);
 }
 
+/*
+ * Full conditional probability that coordinate j is included, given the other
+ * coordinates, under the target f_k(gamma) proportional to exp{-k IC(gamma)}:
+ *
+ *      P(gamma_j = 1 | gamma_-j) = 1 / (1 + exp{-k (IC_out - IC_in)}),
+ *
+ * where IC_in and IC_out are the criteria of gamma_-j with j in and out.  At a
+ * proposal for j the sampler holds both: the current model's criterion (curic)
+ * and the proposal's score (propic).  drop = 1 means j is currently in, so the
+ * current model is the "in" side.  ok = 0 means the proposal could not be
+ * fitted, so it lies outside the support and the conditional puts all its mass
+ * on the current value of j; the same holds when the criterion difference is
+ * undefined (both sides infinite).  For an addition scored by one IRLS step the
+ * score is never below the exact criterion, so the value is a lower bound of the
+ * exact conditional when j is out.  Averaging this over the recorded coordinate
+ * visits gives the Rao-Blackwellised inclusion probability (see rungibbs).
+ */
+double condin(double curic, double propic, int ok, int drop, double k)
+{
+    if (!ok)
+        return (double) drop;
+    double icin = drop ? curic : propic;
+    double icout = drop ? propic : curic;
+    double d = k * (icout - icin);
+    if (ISNAN(d))
+        return (double) drop;
+    return 1.0 / (1.0 + exp(-d));
+}
+
+/* Slot limits of the Rao-Blackwell model table: 2^12 at start, doubling at half
+ * load, at most 2^22 slots (about 70 MB). */
+#define RBM_MINSLOT ((size_t) 1 << 12)
+#define RBM_MAXSLOT ((size_t) 1 << 22)
+
+/* Fixed 64-bit key of coordinate j (0-based): the splitmix64 finaliser of j + 1.
+ * The key of a model is the XOR of the keys of its included coordinates, so the
+ * empty model has key 0 and flipping j changes the key by zkey(j). */
+uint64_t zkey(int j)
+{
+    uint64_t z = (uint64_t) (j + 1) * 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+/* Set an accumulator to the empty, unallocated state (slots come on first add). */
+void rbminit(rbmt *t)
+{
+    t->key = NULL;
+    t->mass = NULL;
+    t->used = NULL;
+    t->size = 0;
+    t->nkey = 0;
+    t->full = 0;
+}
+
+/* Free the slots of an accumulator and reset it. */
+void rbmfree(rbmt *t)
+{
+    R_Free(t->key);
+    R_Free(t->mass);
+    R_Free(t->used);
+    rbminit(t);
+}
+
+/* Slot of key h in a table of size slots: the probe start is the low bits of h,
+ * which are already well mixed by zkey; returns the slot holding h or the first
+ * free slot on its probe path. */
+static size_t rbmslot(const uint64_t *key, const unsigned char *used, size_t size, uint64_t h)
+{
+    size_t mask = size - 1;
+    size_t i = (size_t) (h ^ (h >> 32)) & mask;
+    while (used[i] && key[i] != h)
+        i = (i + 1) & mask;
+    return i;
+}
+
+/* Reallocate the table to nsize slots and reinsert every key.  Main thread only
+ * (R_Calloc stops with an R error if memory runs out).  Returns 0. */
+static int rbmgrow(rbmt *t, size_t nsize)
+{
+    uint64_t *key = R_Calloc(nsize, uint64_t);
+    double *mass = R_Calloc(nsize, double);
+    unsigned char *used = R_Calloc(nsize, unsigned char);
+    for (size_t i = 0; i < t->size; i++)
+    {
+        if (!t->used[i])
+            continue;
+        size_t s = rbmslot(key, used, nsize, t->key[i]);
+        key[s] = t->key[i];
+        mass[s] = t->mass[i];
+        used[s] = 1;
+    }
+    R_Free(t->key);
+    R_Free(t->mass);
+    R_Free(t->used);
+    t->key = key;
+    t->mass = mass;
+    t->used = used;
+    t->size = nsize;
+    return 0;
+}
+
+/* Add mass m to the model with key h.  A new key that would push the load above
+ * one half doubles the table first; at RBM_MAXSLOT the accumulator is marked
+ * full and ignores further adds. */
+void rbmadd(rbmt *t, uint64_t h, double m)
+{
+    if (t->full)
+        return;
+    if (t->size == 0 && rbmgrow(t, RBM_MINSLOT))
+    {
+        t->full = 1;
+        return;
+    }
+    size_t s = rbmslot(t->key, t->used, t->size, h);
+    if (!t->used[s])
+    {
+        if (2 * (t->nkey + 1) > t->size)
+        {
+            if (t->size >= RBM_MAXSLOT || rbmgrow(t, 2 * t->size))
+            {
+                t->full = 1;
+                return;
+            }
+            s = rbmslot(t->key, t->used, t->size, h);
+        }
+        t->key[s] = h;
+        t->used[s] = 1;
+        t->nkey++;
+    }
+    t->mass[s] += m;
+}
+
+/* Accumulated mass of the model with key h (0 if it never received any). */
+double rbmget(const rbmt *t, uint64_t h)
+{
+    if (t->size == 0)
+        return 0.0;
+    size_t s = rbmslot(t->key, t->used, t->size, h);
+    return t->used[s] ? t->mass[s] : 0.0;
+}
+
+/* qsort comparator for model keys, ascending. */
+static int keycmp(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *) a;
+    uint64_t y = *(const uint64_t *) b;
+    return (x > y) - (x < y);
+}
+
+/*
+ * Rao-Blackwellised model probabilities from an accumulator filled over tot
+ * coordinate visits.  For each of the nm summarised models (coefficient columns
+ * of the nr x nm matrix coef, intercept in row 0, predictor c in row c) the model
+ * is read from its non-zero rows and mprb[i] = mass / tot.  The visited models are
+ * the distinct rows of the lenf x (1+ps) indicator matrix omat; *unvis = 1 minus
+ * their total probability, the estimated probability of the models the chain
+ * never recorded.  A full accumulator gives NA throughout.  Main thread only
+ * (scratch from R_Calloc, which stops with an R error if memory runs out).
+ * Returns 0.
+ */
+int rbmodp(const rbmt *t, double tot, const double *coef, int nr, int nm, const int *omat, int lenf, int ps, double *mprb, double *unvis)
+{
+    if (t->full)
+    {
+        for (int i = 0; i < nm; i++)
+            mprb[i] = NA_REAL;
+        *unvis = NA_REAL;
+        return 0;
+    }
+    for (int i = 0; i < nm; i++)
+    {
+        uint64_t h = 0;
+        for (int c = 1; c < nr; c++)
+        {
+            if (coef[(size_t) c + (size_t) i * nr] != 0.0)
+                h ^= zkey(c - 1);
+        }
+        mprb[i] = rbmget(t, h) / tot;
+    }
+    uint64_t *keys = R_Calloc((size_t) lenf, uint64_t);
+    for (int r = 0; r < lenf; r++)
+    {
+        uint64_t h = 0;
+        for (int c = 1; c <= ps; c++)
+        {
+            if (omat[(size_t) r + (size_t) c * lenf])
+                h ^= zkey(c - 1);
+        }
+        keys[r] = h;
+    }
+    qsort(keys, (size_t) lenf, sizeof(uint64_t), keycmp);
+    double vis = 0.0;
+    for (int r = 0; r < lenf; r++)
+    {
+        if (r > 0 && keys[r] == keys[r - 1])
+            continue;
+        vis += rbmget(t, keys[r]) / tot;
+    }
+    R_Free(keys);
+    *unvis = 1.0 - vis;
+    return 0;
+}
+
+/* Sum of mass / tot over the distinct models of rows r0..r1-1 of the lenf x (1+ps)
+ * indicator matrix omat, where a model's mass is rbmget(t) minus rbmget(h) (h
+ * NULL: no subtraction).  keys is scratch for r1 - r0 keys. */
+static double rbmvsum(const rbmt *t, const rbmt *h, double tot, const int *omat, int lenf, int ps, int r0, int r1, uint64_t *keys)
+{
+    int nk = r1 - r0;
+    for (int r = r0; r < r1; r++)
+    {
+        uint64_t z = 0;
+        for (int c = 1; c <= ps; c++)
+        {
+            if (omat[(size_t) r + (size_t) c * lenf])
+                z ^= zkey(c - 1);
+        }
+        keys[r - r0] = z;
+    }
+    qsort(keys, (size_t) nk, sizeof(uint64_t), keycmp);
+    double vis = 0.0;
+    for (int r = 0; r < nk; r++)
+    {
+        if (r > 0 && keys[r] == keys[r - 1])
+            continue;
+        double m = rbmget(t, keys[r]);
+        if (h)
+            m -= rbmget(h, keys[r]);
+        vis += m / tot;
+    }
+    return vis;
+}
+
+/*
+ * RB-split estimate of the probability of the models a run never records (Ghosh
+ * and Clyde 2011).  Using the same draws to choose the recorded set V and to
+ * estimate its mass biases the mass of V up (rbmodp's unvis is too small), so the
+ * recorded rows are split into halves A = 0..len/2-1 and B = len/2..lenf-1: the
+ * visited set of one half is weighted by the Rao-Blackwell masses of the other.
+ * t holds the masses of all lenf rows' visits, h those of half B only, so half A's
+ * masses are t - h.  *unvs = 1 - (mass_B(V_A) + mass_A(V_B)) / 2, an estimate of
+ * the probability outside the visited set of a run of half the length.  A full
+ * accumulator, or lenf < 2, gives NA.  Main thread only (scratch from
+ * R_Calloc).  Returns 0.
+ */
+int rbsplit(const rbmt *t, const rbmt *h, const int *omat, int lenf, int ps, double *unvs)
+{
+    int na = lenf / 2;
+    int nb = lenf - na;
+    if (t->full || h->full || na < 1)
+    {
+        *unvs = NA_REAL;
+        return 0;
+    }
+    uint64_t *keys = R_Calloc((size_t) nb, uint64_t);
+    double ma = rbmvsum(h, NULL, (double) nb * ps, omat, lenf, ps, 0, na, keys);
+    double mb = rbmvsum(t, h, (double) na * ps, omat, lenf, ps, na, lenf, keys);
+    R_Free(keys);
+    *unvs = 1.0 - 0.5 * (ma + mb);
+    return 0;
+}
+
 /* Lower bound in the ascending tail active[1..nact-1]: the first index holding a
  * value >= val, or nact when every stored value is smaller.  active[0] is the
  * intercept slot and is never a search candidate, so the scan starts at 1.  A
@@ -1165,20 +1775,36 @@ int actfind(const int *active, int nact, int val)
     return lo;
 }
 
-int rungibbs(const double *y, const double *X, const double *pw, int n, int p1, int p2, const int *smod, int perm, int len, double k, double gamma, int p0, int info, int family, int nvars, rngt *rng, int *omat, double *ofrq, double *oic, gbwst *wsi)
+int rungibbs(const double *y, const double *X, const double *pw, int n, int p1, int p2, const int *smod, int perm, int len, double k, double gamma, int p0, int info, int family, int nvars, rngt *rng, int *omat, double *ofrq, double *orb, double *oic, rbmt *rbm, rbmt *rbh, gbwst *wsi, int exch)
 {
     int ptot  = p1 + p2;
     int ptot1 = ptot + 1;
-    int a, b, i;
+    int a, i;
 
     /* Proposal scoring for the iterative families: score each single-coordinate
-     * proposal with ONE warm-started IRLS step (prop_maxit = 1) -- the warm start
-     * is one column from the current fit, so a single Newton step is an accurate
-     * proposal score -- and re-fit the accepted model to full convergence before
-     * committing, so the recorded ICs and warm-start coefficients stay exact and
-     * only the accept/reject decision uses the cheap approximate score.  The
-     * gaussian family has no IRLS, so its direct fit is always exact. */
+     * ADDITION with ONE warm-started IRLS step (prop_maxit = 1) -- the warm start
+     * is the current fit with a zero on the new column, so a single Newton step is
+     * an accurate proposal score -- and re-fit the accepted model to full
+     * convergence before committing, so the recorded ICs and warm-start
+     * coefficients stay exact and only the accept/reject decision uses the cheap
+     * approximate score.  REMOVALS are fitted exactly (see the proposal below), and
+     * so are additions to a model near separation (irlscache sets c.nearsep), where
+     * the one-step score understates the gain.  The gaussian family has no IRLS,
+     * so its direct fit is always exact. */
     int prop_maxit = (family != FAM_GAUSSIAN) ? 1 : IRLS_MAXIT;
+
+    /* exch = 1 (iterative families): add the second stage of delayed acceptance,
+     * so the chain targets exp(-k IC) exactly although additions are scored by one
+     * IRLS step (see the acceptance below).  The Rao-Blackwell terms still use the
+     * one-step score.  exbx/exby save the coefficient state around the removal
+     * check; allocated with R_Calloc, so exch = 1 is for the main thread only. */
+    if (family == FAM_GAUSSIAN) exch = 0;
+    double *exbx = NULL, *exby = NULL;
+    if (exch)
+    {
+        exbx = R_Calloc((size_t) 2 * ptot1, double);
+        exby = exbx + ptot1;
+    }
 
     /* Use the caller's workspace, or allocate a private one (main thread only)
      * when wsi is NULL.  Pointing the original locals at the workspace fields
@@ -1195,7 +1821,7 @@ int rungibbs(const double *y, const double *X, const double *pw, int n, int p1, 
     int    *inc    = ws->inc;
     int    *active = ws->active;
     int    *ord    = ws->ord;
-    double *G = ws->G, *Gy = ws->Gy, *Sbuf = ws->Sbuf, *bbuf = ws->bbuf;
+    double *Gdg = ws->Gdg, *Gy = ws->Gy, *Sbuf = ws->Sbuf, *bbuf = ws->bbuf;
     double *D = ws->D, *wq = ws->wq, *wn = ws->wn;
     double *Dpack = ws->Dpack, *Dw = ws->Dw;
     double *bfull = ws->bfull, *b0 = ws->b0, *bprop = ws->bprop;
@@ -1210,13 +1836,21 @@ int rungibbs(const double *y, const double *X, const double *pw, int n, int p1, 
     c.y = y;
     c.X = X;
     c.pw = pw;
-    c.G = c.Gy = NULL;
+    c.Grow = NULL;
+    c.Gdg = c.Gpool = NULL;
+    c.Gown = NULL;
+    c.Gstamp = NULL;
+    c.Gnslot = 0;
+    c.Gclock = 0;
+    c.inc = inc;
+    c.Gy = NULL;
     c.Sbuf = c.bbuf = NULL;
     c.Ufac = c.Uw = c.Upan = c.zsq = c.spiv = NULL;
     c.D = c.wq = c.wn = NULL;
     c.Dpack = c.Dw = NULL;
     c.bfull = c.b0 = c.bprop = NULL;
     c.cwz = NULL;
+    c.nearsep = 0;
     c.Gpan = c.Gfac = c.Gwb = c.Ggd = c.Ggv = c.Gs2 = c.Gcj = NULL;
     c.GDws = c.Getah = c.Getac = c.Gmuc = NULL;
     c.Gact = NULL;
@@ -1232,40 +1866,29 @@ int rungibbs(const double *y, const double *X, const double *pw, int n, int p1, 
 
     if (family == FAM_GAUSSIAN)
     {
-        /* Precompute the weighted Gram matrix ONCE for the whole run:
-         *   G  = M'WM   ((1+ptot) x (1+ptot)),   M = [1 | X], W = diag(pw)
+        /* The weighted Gram matrix G = M'WM ((1+ptot) x (1+ptot), M = [1 | X],
+         * W = diag(pw)) is held as a row cache (gramrow): only diag(G) is built
+         * here, and a row is computed the first time a fit needs it.  Also
          *   Gy = M'Wy   (1+ptot),    yty = y'Wy,    sumlogw = sum_i log(w_i).
-         * Layout of G: row/col 0 is the intercept, so G[0]=sum w_i, the first
-         * row/col holds the weighted column sums sum w_i x_ia, and the interior
-         * block holds sum w_i x_ia x_ib (symmetric).  Every later candidate fit
-         * reads a sub-block of these arrays -- it never touches X or y again. */
+         * Row/col 0 of G is the intercept: G[0,0] = sum w_i, G[0,a] = sum w_i x_ia,
+         * and the interior holds sum w_i x_ia x_ib (symmetric).  Every candidate fit
+         * reads these -- it never touches y again. */
         double yty = 0.0, sumw = 0.0, sumlogw = 0.0;
         for (i = 0; i < n; i++)
         {
             sumw += pw[i];
             sumlogw += log(pw[i]);
         }
-        G[0] = sumw;                                   /* intercept'W intercept */
+        Gdg[0] = sumw;                                 /* intercept'W intercept */
         for (a = 0; a < ptot; a++)
         {
             const double *Xa = X + (size_t) a * n;
-            double col = 0.0;
-            for (i = 0; i < n; i++) col += pw[i] * Xa[i];
-            G[(a + 1) * ptot1] = col;
-            G[a + 1] = col;
+            double s = 0.0;
+            for (i = 0; i < n; i++) s += pw[i] * Xa[i] * Xa[i];
+            Gdg[a + 1] = s;
         }
-        for (a = 0; a < ptot; a++)
-        {
-            const double *Xa = X + (size_t) a * n;
-            for (b = a; b < ptot; b++)
-            {
-                const double *Xb = X + (size_t) b * n;
-                double s = 0.0;
-                for (i = 0; i < n; i++) s += pw[i] * Xa[i] * Xb[i];
-                G[(a + 1) * ptot1 + (b + 1)] = s;
-                G[(b + 1) * ptot1 + (a + 1)] = s;
-            }
-        }
+        for (a = 0; a < ptot1; a++) ws->Grow[a] = NULL;      /* new design: */
+        for (a = 0; a < ws->Gnslot; a++) ws->Gown[a] = -1;   /* empty cache */
         double sy = 0.0;
         for (i = 0; i < n; i++)
         {
@@ -1280,7 +1903,14 @@ int rungibbs(const double *y, const double *X, const double *pw, int n, int p1, 
             for (i = 0; i < n; i++) s += pw[i] * Xa[i] * y[i];
             Gy[a + 1] = s;
         }
-        c.G = G;
+        c.Grow = ws->Grow;
+        c.Gdg = Gdg;
+        c.Gpool = ws->Gpool;
+        c.Gown = ws->Gown;
+        c.Gstamp = ws->Gstamp;
+        c.Gnslot = ws->Gnslot;
+        c.Gclock = 0;
+        c.inc = inc;
         c.Gy = Gy;
         c.yty = yty;
         c.sumlogw = sumlogw;
@@ -1382,6 +2012,16 @@ int rungibbs(const double *y, const double *X, const double *pw, int n, int p1, 
 
     if (ofrq)
         for (a = 0; a < p1; a++) ofrq[a] = 0.0;
+    if (orb)
+        for (a = 0; a < p1; a++) orb[a] = 0.0;
+
+    /* key of the current model for the Rao-Blackwell model masses (see rbmt):
+     * XOR of the keys of the included toggleable coordinates */
+    uint64_t hkey = 0;
+    if (rbm)
+        for (a = 0; a < p1; a++)
+            if (inc[a])
+                hkey ^= zkey(a);
 
     /*
      * Batched add-scoring state (gaussian only).  The batch is valid for exactly
@@ -1428,6 +2068,13 @@ int rungibbs(const double *y, const double *X, const double *pw, int n, int p1, 
     int nsweep = 2 * len;
     for (int sw = 0; sw < nsweep; sw++)
     {
+        /* recorded sweeps accumulate the Rao-Blackwell terms (orb and rbm may be
+         * NULL): rec for the inclusion probabilities, recm for the model masses */
+        int rec = (orb != NULL && sw >= len);
+        int recm = (rbm != NULL && sw >= len);
+        /* the second half of the recorded sweeps also feeds rbh (RB-split) */
+        int rech = (recm && rbh != NULL && sw >= len + len / 2);
+
         /* perm = TRUE: visit each of the p1 toggleable coordinates exactly once
          * per sweep, in a fresh random order (Fisher-Yates), i.e. without
          * replacement.  perm = FALSE: the fixed 0..p1-1 systematic sweep. */
@@ -1449,9 +2096,20 @@ int rungibbs(const double *y, const double *X, const double *pw, int n, int p1, 
              * the in-order sweep position; both are always in [0, p1-1] */
             int j = perm ? ord[step] : step;
 
-            /* reject moves that would empty the model or exceed the size cap */
+            /* reject moves that would empty the model or exceed the size cap; the
+             * blocked side is outside the support, so the full conditional of
+             * coordinate j is its current value */
             int pnsel = nsel + (inc[j] ? -1 : 1);
-            if (pnsel < 1 || pnsel > nvars) continue;
+            if (pnsel < 1 || pnsel > nvars)
+            {
+                if (rec)
+                    orb[j] += inc[j];
+                if (recm)
+                    rbmadd(rbm, hkey, 1.0);
+                if (rech)
+                    rbmadd(rbh, hkey, 1.0);
+                continue;
+            }
 
             /* Splice coordinate j into (or out of) the sorted active list at its
              * ascending position.  r and drop are kept because a rejected proposal
@@ -1480,6 +2138,7 @@ int rungibbs(const double *y, const double *X, const double *pw, int n, int p1, 
              * then for the panel that scores every addition from them */
             int cached = 0;
             int gbatched = 0;
+            int exactadd = 0;
             if (usecache && !drop)
             {
                 if (!icache)
@@ -1487,6 +2146,15 @@ int rungibbs(const double *y, const double *X, const double *pw, int n, int p1, 
                     irlscache(&c, active, nact);
                     icache = 1;
                 }
+                /* Near separation the one-step score understates an addition's gain
+                 * (the chain then under-visits near-separated models), so additions
+                 * to such a model are fitted exactly; well-posed models never set
+                 * the flag and keep the one-step score at no extra cost. */
+                if (c.nearsep)
+                    exactadd = 1;
+            }
+            if (usecache && !drop && !exactadd)
+            {
                 cached = 1;
                 /* nact*nact <= ptot the amortisation condition: building the panel
                  * costs about n*q*ptot1 and each addition scored from it saves about
@@ -1532,7 +2200,38 @@ int rungibbs(const double *y, const double *X, const double *pw, int n, int p1, 
             }
             else
             {
-                propic = modelic(&c, active, pq, prop_maxit, &ok, cached);
+                /* A removal is scored by an exact (full) fit.  One Newton step from
+                 * the current coefficients minus a large one can land far from the
+                 * smaller model's optimum -- under quasi-separation by thousands of
+                 * criterion units -- which would make every removal look hopeless
+                 * and freeze the chain.  Removals are at most nvars per sweep, so
+                 * this costs little.  Additions keep the one-step score unless the
+                 * current model is near separation (exactadd, see irlscache). */
+                propic = modelic(&c, active, pq, (drop || exactadd) ? IRLS_MAXIT : prop_maxit, &ok, cached);
+            }
+
+            /* Rao-Blackwell term from the acceptance score, before the decision,
+             * so it depends on gamma_-j only and not on the uniform draw */
+            if (rec || recm)
+            {
+                double cj = condin(curic, propic, ok, drop, k);
+                if (rec)
+                    orb[j] += cj;
+                if (recm)
+                {
+                    /* split the visit between the model with j in (mass cj) and
+                     * the model with j out (mass 1 - cj); one is the current model */
+                    uint64_t hin = drop ? hkey : hkey ^ zkey(j);
+                    uint64_t hout = drop ? hkey ^ zkey(j) : hkey;
+                    if (cj > 0.0)
+                        rbmadd(rbm, hin, cj);
+                    if (cj < 1.0)
+                        rbmadd(rbm, hout, 1.0 - cj);
+                    if (rech && cj > 0.0)
+                        rbmadd(rbh, hin, cj);
+                    if (rech && cj < 1.0)
+                        rbmadd(rbh, hout, 1.0 - cj);
+                }
             }
 
             /* Metropolis acceptance A = min(1, exp{k*(IC_cur - IC_prop)}):
@@ -1553,38 +2252,78 @@ int rungibbs(const double *y, const double *X, const double *pw, int n, int p1, 
                      * bordered update, which differs from a direct factorisation of
                      * the same model in the last bits.  One re-fit covers both -- a
                      * batched proposal of an iterative family must not be fitted
-                     * twice.  If the direct fit is singular the families part ways:
-                     * the gaussian batch needs a usable factor to continue, so the
-                     * move is rejected, while an iterative family keeps the one-step
-                     * score and the one-step coefficients in bprop.  A batch-scored
-                     * acceptance has no one-step coefficients yet -- irlsic derives
-                     * the criterion from the panel without ever writing bprop -- so
-                     * its one-step fit is recovered here by the same call the
-                     * per-proposal path makes, keeping the score and bprop on that
-                     * convention; if even the one-step system is singular the
-                     * proposal was never fittable and the move is rejected. */
-                    if (prop_maxit != IRLS_MAXIT || batched || gbatched)
+                     * twice.  If the direct fit is singular the move is rejected in
+                     * every family, so the current state always carries the
+                     * criterion and coefficients of a converged fit: a model whose
+                     * exact fit fails is treated as unfittable, exactly as when the
+                     * per-proposal fit itself fails.  Nothing is committed on a
+                     * rejection, so no one-step or stale coefficients enter the
+                     * warm-start state. */
+                    if ((prop_maxit != IRLS_MAXIT && !drop && !exactadd) || batched || gbatched)
                     {
                         int ok2;
+                        double apxic = propic;
                         double exic = modelic(&c, active, pq, IRLS_MAXIT, &ok2, 0);
                         if (ok2)
+                        {
                             propic = exic;
-                        else if (family == FAM_GAUSSIAN)
+                            /* exch: second stage of delayed acceptance (Christen and
+                             * Fox 2005) for a one-step addition x -> y.  The reverse
+                             * removal is scored exactly, so the stage-2 ratio is
+                             *   min(f(y), f(x)) / min(f(x), f~(y)),  f = exp(-k IC),
+                             * which is >= 1 whenever the one-step IC is not below
+                             * the exact one (the usual case): no draw is then made. */
+                            if (exch && family != FAM_GAUSSIAN)
+                            {
+                                double la = k * (fmax(curic, apxic) - fmax(curic, exic));
+                                if (la < 0.0 && UNIF(rng) >= exp(la))
+                                    accept = 0;
+                            }
+                        }
+                        else
                             accept = 0;
-                        else if (gbatched)
+                    }
+                    else if (exch && drop && family != FAM_GAUSSIAN)
+                    {
+                        /* exch: second stage for an exact removal x -> y.  Its
+                         * reverse, the addition y -> x, is scored by one IRLS step
+                         * from y (exactly when y is near separation), so the
+                         * stage-2 ratio is
+                         *   min(f(y), f~_y(x)) / min(f(y), f(x)).
+                         * f~_y(x) needs y's coefficients as the warm start and y's
+                         * shared first-step weights: commit y's coefficients, score
+                         * the addition of j back, then restore what a rejection or
+                         * the commit below expects.  Run only for removals that
+                         * passed stage 1, a few per sweep. */
+                        for (int a2 = 0; a2 < ptot1; a2++) exbx[a2] = bfull[a2];
+                        for (int r2 = 0; r2 < pq; r2++) exby[r2] = bprop[r2];
+                        COMMIT_BETA(pq);
+                        irlscache(&c, active, pq);
+                        double rvic = curic;          /* y near separation: exact */
+                        if (!c.nearsep)
                         {
                             int ok3;
-                            double onic = modelic(&c, active, pq, prop_maxit, &ok3, cached);
-                            if (ok3)
-                                propic = onic;
-                            else
-                                accept = 0;
+                            memmove(active + r + 1, active + r, (size_t) (pq - r) * sizeof(int));
+                            active[r] = val;          /* active = x */
+                            rvic = modelic(&c, active, nact, prop_maxit, &ok3, 1);
+                            memmove(active + r, active + r + 1, (size_t) (nact - r - 1) * sizeof(int));
+                            if (!ok3)
+                                rvic = R_PosInf;      /* y -> x never accepted */
                         }
+                        double la = k * (fmax(propic, curic) - fmax(propic, rvic));
+                        if (la < 0.0 && UNIF(rng) >= exp(la))
+                            accept = 0;
+                        for (int a2 = 0; a2 < ptot1; a2++) bfull[a2] = exbx[a2];
+                        for (int r2 = 0; r2 < pq; r2++) bprop[r2] = exby[r2];
+                        icache = 0;                   /* c.cwz now holds y's weights */
+                        gbatch = 0;
                     }
                 }
                 if (accept)
                 {
                     curic = propic;
+                    if (rbm)
+                        hkey ^= zkey(j);
                     nsel   = pnsel;
                     nact   = pq;               /* the spliced list is now current */
                     batch  = 0;                /* the active set moved: batch stale */
@@ -1629,9 +2368,12 @@ int rungibbs(const double *y, const double *X, const double *pw, int n, int p1, 
     /* marginal inclusion probability = (times included) / (samples recorded) */
     if (ofrq)
         for (a = 0; a < p1; a++) ofrq[a] /= (double) len;
+    if (orb)
+        for (a = 0; a < p1; a++) orb[a] /= (double) len;
 
     #undef BUILD_ACTIVE
     #undef COMMIT_BETA
+    if (exbx) R_Free(exbx);
     if (owned) gbwsfree(&wsl);
     return 0;
 }
@@ -1703,9 +2445,9 @@ int intcmp(const void *a, const void *b)
 
 /* Allocate every per-search scratch buffer for up to p predictors over n rows.
  * Worst-case sizes (see srwst): everything is bounded by p except the
- * gathered design Xs, which is n*p.  inS2 is zero-initialised (calloc); the rest
- * are fully overwritten before use each iteration.  Returns 1 (freeing any
- * partial allocation) if any allocation fails, else 0. */
+ * gathered design Xs, which is n*p.  All are zero-initialised (R_Calloc); inS2
+ * relies on it, the rest are fully overwritten before use each iteration.  Main
+ * thread only.  Returns 0. */
 int srwsallc(srwst *ws, int p, int n)
 {
     int cap = p > 0 ? p : 1;
@@ -1713,39 +2455,33 @@ int srwsallc(srwst *ws, int p, int n)
     ws->capp = cap;
     ws->n    = n;
 
-    ws->inS2   = (int *)      calloc((size_t) cap, sizeof(int));
-    ws->S2     = (int *)      malloc((size_t) cap * sizeof(int));
-    ws->S1     = (int *)      malloc((size_t) cap * sizeof(int));
-    ws->assign = (int *)      malloc((size_t) cap * sizeof(int));
-    ws->vfreq  = (double *)   malloc((size_t) cap * sizeof(double));
-    ws->seeds  = (uint64_t *) malloc((size_t) cap * sizeof(uint64_t));
-    ws->arr    = (fit *)      malloc((size_t) cap * sizeof(fit));
-    ws->xs     = (int *)      malloc((size_t) cap * sizeof(int));
-    ws->s0     = (int *)      malloc((size_t) cap * sizeof(int));
-    ws->fr     = (double *)   malloc((size_t) cap * sizeof(double));
-    ws->Xs     = (double *)   malloc((size_t) rows * cap * sizeof(double));
-
-    if (!ws->inS2 || !ws->S2 || !ws->S1 || !ws->assign || !ws->vfreq || !ws->seeds || !ws->arr || !ws->xs || !ws->s0 || !ws->fr || !ws->Xs)
-    {
-        srwsfree(ws);
-        return 1;
-    }
+    ws->inS2   = R_Calloc((size_t) cap, int);
+    ws->S2     = R_Calloc((size_t) cap, int);
+    ws->S1     = R_Calloc((size_t) cap, int);
+    ws->assign = R_Calloc((size_t) cap, int);
+    ws->vfreq  = R_Calloc((size_t) cap, double);
+    ws->seeds  = R_Calloc((size_t) cap, uint64_t);
+    ws->arr    = R_Calloc((size_t) cap, fit);
+    ws->xs     = R_Calloc((size_t) cap, int);
+    ws->s0     = R_Calloc((size_t) cap, int);
+    ws->fr     = R_Calloc((size_t) cap, double);
+    ws->Xs     = R_Calloc((size_t) rows * cap, double);
     return 0;
 }
 
 void srwsfree(srwst *ws)
 {
-    free(ws->inS2);
-    free(ws->S2);
-    free(ws->S1);
-    free(ws->assign);
-    free(ws->vfreq);
-    free(ws->seeds);
-    free(ws->arr);
-    free(ws->xs);
-    free(ws->s0);
-    free(ws->fr);
-    free(ws->Xs);
+    R_Free(ws->inS2);
+    R_Free(ws->S2);
+    R_Free(ws->S1);
+    R_Free(ws->assign);
+    R_Free(ws->vfreq);
+    R_Free(ws->seeds);
+    R_Free(ws->arr);
+    R_Free(ws->xs);
+    R_Free(ws->s0);
+    R_Free(ws->fr);
+    R_Free(ws->Xs);
 }
 
 /*
@@ -1826,7 +2562,7 @@ static int scrblks(const double *y, const double *X, const double *pw, int n, co
          * within-block sampler reports only the inclusion frequencies `fr` */
         rngt rng;
         rngseed(&rng, seeds[b]);
-        int rc = rungibbs(y, Xb, pw, n, pb, nS2, s0, perm, len, k, gamma, p0, info, family, pb + nS2, &rng, NULL, fr, NULL, ws);
+        int rc = rungibbs(y, Xb, pw, n, pb, nS2, s0, perm, len, k, gamma, p0, info, family, pb + nS2, &rng, NULL, fr, NULL, NULL, NULL, NULL, ws, 0);
         if (rc)
         {
             #ifdef _OPENMP
@@ -1889,7 +2625,7 @@ static void drwblks(int nS1, int h, int *assign, uint64_t *seeds)
 /* Public entry points.                                               */
 /* ------------------------------------------------------------------ */
 
-int gibbssam(const double *y, const double *X, const double *pw, int n, int p, int nvars, int perm, int len, double k, double gamma, int info, int family, int *mbuf, double *sicbuf, double *vpbuf)
+int gibbssam(const double *y, const double *X, const double *pw, int n, int p, int nvars, int perm, int len, double k, double gamma, int info, int family, int *mbuf, double *sicbuf, double *vpbuf, double *rbbuf, rbmt *rbm, rbmt *rbh, int exch)
 {
     if (nvars < 1) nvars = 1;
     if (nvars > p) nvars = p;
@@ -1898,11 +2634,10 @@ int gibbssam(const double *y, const double *X, const double *pw, int n, int p, i
      * is capped at nvars.  The start model is empty (null start, intercept only),
      * so the zero-filled s0 is the start model.  rng = NULL means it uses R's RNG
      * on the main thread (serial). */
-    int *s0 = (int *) calloc((size_t) p, sizeof(int));
-    if (!s0) return 1;
+    int *s0 = R_Calloc((size_t) p, int);
 
-    int fail = rungibbs(y, X, pw, n, p, 0, s0, perm, len, k, gamma, p, info, family, nvars, /*rng=*/NULL, mbuf, vpbuf, sicbuf, /*ws=*/NULL);
-    free(s0);
+    int fail = rungibbs(y, X, pw, n, p, 0, s0, perm, len, k, gamma, p, info, family, nvars, /*rng=*/NULL, mbuf, vpbuf, rbbuf, sicbuf, rbm, rbh, /*ws=*/NULL, exch);
+    R_Free(s0);
     return fail;
 }
 
@@ -1966,19 +2701,26 @@ int ibgssel(const double *y, const double *X, const double *pw, int n, int p, in
         double *fr = ws.fr;
         gathcols(X, n, xs, ps, Xs);
         for (int i = 0; i < ps; i++) s0[i] = 0;
-        fail = rungibbs(y, Xs, pw, n, ps, 0, s0, perm, len, k, gamma, p0, info, family, ps, NULL, NULL, fr, NULL, NULL);
+        fail = rungibbs(y, Xs, pw, n, ps, 0, s0, perm, len, k, gamma, p0, info, family, ps, NULL, NULL, fr, NULL, NULL, NULL, NULL, NULL, 0);
         if (fail) break;
 
-        /* THRESHOLD: rebuild S2 from the candidates with fr > tau.  If no
-         * candidate clears tau (cnt <= 1) we keep them all rather than empty S2,
-         * so the important set never collapses to nothing between iterations. */
+        /* THRESHOLD: rebuild S2 from the candidates with fr > tau.  If none
+         * clears tau, keep only the most probable candidate (the first in column
+         * order on ties; none if every probability is zero), so the next screen
+         * conditions on the strongest signal without forcing the other
+         * candidates into every block fit. */
         int cnt = 0;
-        for (int i = 0; i < ps; i++) if (fr[i] > tau) cnt++;
+        int top = 0;
+        for (int i = 0; i < ps; i++)
+        {
+            if (fr[i] > tau) cnt++;
+            if (fr[i] > fr[top]) top = i;
+        }
         memset(inS2, 0, (size_t) p * sizeof(int));
         nS2 = 0;
         for (int i = 0; i < ps; i++)
         {
-            if (cnt > 1 ? (fr[i] > tau) : 1)
+            if (cnt > 0 ? (fr[i] > tau) : (i == top && fr[i] > 0.0))
             {
                 S2[nS2] = xs[i];
                 inS2[xs[i]] = 1;
@@ -2050,7 +2792,7 @@ int ibgsrun(const double *y, const double *X, const double *pw, int n, int p, co
     double *fr = R_Calloc((size_t) ps, double);
 
     gathcols(X, n, xs, ps, Xs);
-    int fail = rungibbs(y, Xs, pw, n, ps, 0, s0, perm, lenf, k, gamma, p, info, family, ps, NULL, omat, fr, oic, NULL);
+    int fail = rungibbs(y, Xs, pw, n, ps, 0, s0, perm, lenf, k, gamma, p, info, family, ps, NULL, omat, fr, NULL, oic, NULL, NULL, NULL, 0);
 
     if (!fail)
     {
@@ -2119,7 +2861,9 @@ void glmcoef(const double *y, const double *X, const double *pw, int n, int q, i
         double *Dpack = R_Calloc((size_t) n * p1, double);
         double *Dw    = R_Calloc((size_t) n * p1, double);
         double dev2;
-        if (glmirls(family, y, pw, D, active, n, p1, IRLS_MAXIT, wq, wn, Dpack, Dw, &dev2, NULL, bout, NULL))
+        /* singular (1) -> zeros; a fit that did not converge (2) keeps its last
+         * iterate, as before the non-convergence code existed */
+        if (glmirls(family, y, pw, D, active, n, p1, IRLS_MAXIT, wq, wn, Dpack, Dw, &dev2, NULL, bout, NULL, 0) == 1)
             for (int a = 0; a < p1; a++) bout[a] = 0.0;
         R_Free(wq);
         R_Free(wn);
@@ -2188,13 +2932,30 @@ static double round15(double x)
     return strtod(buf, NULL);
 }
 
+/* Size of each recorded model.  omat is the len x (1 + p) column-major 0/1
+ * matrix of recorded models written by the samplers (column 0 the constant,
+ * columns 1..p the predictors); sz[r] = number of predictors in recorded model
+ * r.  The R wrappers use it for the share of recorded models at the size cap.
+ * Returns nothing; writes sz[0..len-1]. */
+void omsize(const int *omat, int len, int p, int *sz)
+{
+    for (int r = 0; r < len; r++)
+    {
+        int s = 0;
+        for (int c = 1; c <= p; c++)
+        {
+            s += omat[(size_t) r + (size_t) c * len];
+        }
+        sz[r] = s;
+    }
+}
+
 /* Number of retained models = min(n_req, #distinct criterion values in
  * oic[0..lenf-1]).  The wrapper calls this to size the summary outputs exactly
- * before calling the family summarizer.  Returns -1 on allocation failure. */
+ * before calling the family summarizer.  Main thread only (R_Calloc). */
 int summnm(const double *oic, int lenf, int n_req)
 {
-    double *a = (double *) malloc((size_t) lenf * sizeof(double));
-    if (!a) return -1;
+    double *a = R_Calloc((size_t) lenf, double);
     for (int s = 0; s < lenf; s++) a[s] = round15(oic[s]);
     qsort(a, (size_t) lenf, sizeof(double), dblcmp);
     int d = 0;
@@ -2206,7 +2967,7 @@ int summnm(const double *oic, int lenf, int n_req)
         d++;
         i = j;
     }
-    free(a);
+    R_Free(a);
     return d < n_req ? d : n_req;
 }
 
@@ -2216,11 +2977,10 @@ int summnm(const double *oic, int lenf, int n_req)
  *   rep[g]   = a representative sample index (the group's last element in
  *              (ic asc, idx asc) order = R's order()/cumsum() pick).
  * Writes *nm = min(nm_in, #distinct) groups; the caller sizes the buffers to
- * nm_in.  Returns 0, or 1 on allocation failure. */
+ * nm_in.  Main thread only (R_Calloc).  Returns 0. */
 int summtab(const double *oic, int lenf, int nm_in, double *micic, int *cnt, int *rep, int *nm)
 {
-    sicit *a = (sicit *) malloc((size_t) lenf * sizeof(sicit));
-    if (!a) return 1;
+    sicit *a = R_Calloc((size_t) lenf, sicit);
     for (int s = 0; s < lenf; s++)
     {
         a[s].ic  = oic[s];
@@ -2241,44 +3001,183 @@ int summtab(const double *oic, int lenf, int nm_in, double *micic, int *cnt, int
         i = j;
     }
     *nm = g;
-    free(a);
+    R_Free(a);
     return 0;
 }
 
+/* ----------------------------------------------------------------------------
+ * Grouping the recorded sweeps by MODEL (the inclusion pattern) for the GLM
+ * summary.  Grouping by criterion value (summtab) splits one binomial/poisson
+ * model into several entries when refits from different warm starts differ in
+ * the last bits, and would merge two different models with equal criterion.
+ * Here each recorded row of omat (column-major lenf x (1+ps), predictor columns
+ * 1..ps) is hashed, the rows are sorted by hash, and rows with equal hash are
+ * split by direct comparison, so a hash collision can never merge two models.
+ * Cost O(lenf * ps) plus a sort of lenf hashes.
+ * ------------------------------------------------------------------------- */
+
+/* (hash, sample-index) pair, sorted by hash then index */
+typedef struct { uint64_t h; int idx; } hshit;
+
+/* qsort comparator: hshit by hash ascending, ties by index ascending. */
+static int hshcmp(const void *a, const void *b)
+{
+    const hshit *x = (const hshit *) a;
+    const hshit *y = (const hshit *) b;
+    if (x->h < y->h) return -1;
+    if (x->h > y->h) return  1;
+    return (x->idx > y->idx) - (x->idx < y->idx);
+}
+
+/* FNV-1a hash of the included predictor columns of recorded row r. */
+static uint64_t rowhash(const int *omat, int lenf, int ps, int r)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (int c = 1; c <= ps; c++)
+    {
+        if (omat[(size_t) r + (size_t) c * lenf])
+        {
+            h ^= (uint64_t) c;
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+
+/* Do recorded rows r and s hold the same model? */
+static int rowsame(const int *omat, int lenf, int ps, int r, int s)
+{
+    for (int c = 1; c <= ps; c++)
+        if (omat[(size_t) r + (size_t) c * lenf] != omat[(size_t) s + (size_t) c * lenf])
+            return 0;
+    return 1;
+}
+
+/* (criterion, first visit, group) triple for ordering the models */
+typedef struct { double ic; int first; int g; } grpit;
+
+/* qsort comparator: grpit by criterion ascending, ties by first visit. */
+static int grpcmp(const void *a, const void *b)
+{
+    const grpit *x = (const grpit *) a;
+    const grpit *y = (const grpit *) b;
+    if (x->ic < y->ic) return -1;
+    if (x->ic > y->ic) return  1;
+    return (x->first > y->first) - (x->first < y->first);
+}
+
+/*
+ * Group the lenf recorded sweeps by model.  For each model g, in ascending order
+ * of criterion (ties by first visit), writes gic[g] = its smallest recorded
+ * criterion rounded to 15 significant digits (as summtab reports it), gcnt[g] =
+ * its number of recorded sweeps and grep[g] = its first recorded sweep.  The
+ * output arrays hold lenf entries.  Main thread only (R_Calloc).  Returns the
+ * number of models.
+ */
+int patgroups(const int *omat, const double *oic, int lenf, int ps, double *gic, int *gcnt, int *grep)
+{
+    hshit *a  = R_Calloc((size_t) lenf, hshit);
+    int *gid  = R_Calloc((size_t) lenf, int);
+    grpit *o  = R_Calloc((size_t) lenf, grpit);
+    double *tic = R_Calloc((size_t) lenf, double);
+    int *tcnt = R_Calloc((size_t) lenf, int);
+    for (int r = 0; r < lenf; r++)
+    {
+        a[r].h = rowhash(omat, lenf, ps, r);
+        a[r].idx = r;
+    }
+    qsort(a, (size_t) lenf, sizeof(hshit), hshcmp);
+
+    int ng = 0;
+    int i = 0;
+    while (i < lenf)
+    {
+        int j = i;
+        while (j < lenf && a[j].h == a[i].h) j++;
+        for (int t = i; t < j; t++) gid[t] = -1;
+        for (int t = i; t < j; t++)
+        {
+            if (gid[t] >= 0) continue;
+            int g = ng++;
+            o[g].first = a[t].idx;      /* indices ascend within a hash run */
+            o[g].g = g;
+            tic[g] = oic[a[t].idx];
+            tcnt[g] = 0;
+            for (int u = t; u < j; u++)
+            {
+                if (gid[u] < 0 && rowsame(omat, lenf, ps, a[t].idx, a[u].idx))
+                {
+                    gid[u] = g;
+                    tcnt[g]++;
+                    if (oic[a[u].idx] < tic[g]) tic[g] = oic[a[u].idx];
+                }
+            }
+            o[g].ic = tic[g];
+        }
+        i = j;
+    }
+    qsort(o, (size_t) ng, sizeof(grpit), grpcmp);
+    for (int g = 0; g < ng; g++)
+    {
+        gic[g]  = round15(o[g].ic);
+        gcnt[g] = tcnt[o[g].g];
+        grep[g] = o[g].first;
+    }
+    R_Free(a);
+    R_Free(gid);
+    R_Free(o);
+    R_Free(tic);
+    R_Free(tcnt);
+    return ng;
+}
+
+/* Number of retained models for the GLM summary = min(n_req, #distinct models
+ * among the lenf recorded sweeps).  Main thread only (R_Calloc). */
+int summnmpat(const int *omat, const double *oic, int lenf, int ps, int n_req)
+{
+    double *gic = R_Calloc((size_t) lenf, double);
+    int *gcnt = R_Calloc((size_t) lenf, int);
+    int *grep = R_Calloc((size_t) lenf, int);
+    int ng = patgroups(omat, oic, lenf, ps, gic, gcnt, grep);
+    R_Free(gic);
+    R_Free(gcnt);
+    R_Free(grep);
+    return ng < n_req ? ng : n_req;
+}
+
 /* GLM model-averaging summary: refit the best nm models from the recorded run and
- * write the compact outputs.  omat is the column-major lenf x (1+ps) indicator
+ * write the compact outputs.  The recorded sweeps are grouped by model (inclusion
+ * pattern, see patgroups), so each model appears once with all its visits and its
+ * smallest recorded criterion.  omat is the column-major lenf x (1+ps) indicator
  * matrix ([intercept | ps predictor columns]); xs[c] is the 0-based original
  * column of omat predictor column c+1; coef is the full nr x nm_in matrix
  * (nr = p+1, intercept in row 0, zeros at non-active rows); micout/frqout are
- * length nm_in.  Refits with glmcoef.  Writes *nm models.  Returns 0, or 1 on
- * allocation failure. */
+ * length nm_in.  Refits with glmcoef.  Writes *nm models.  Main thread only
+ * (R_Calloc).  Returns 0. */
 int glmsumm(const double *y, const double *X, const double *pw, int n, int p, const int *xs, int ps, const int *omat, const double *oic, int lenf, int family, int nm_in, double *coef, double *micout, double *frqout, int *nm)
 {
     int nr = p + 1;
     int cap = ps > 0 ? ps : 1;
-    int *cnt = (int *) malloc((size_t) nm_in * sizeof(int));
-    int *rep = (int *) malloc((size_t) nm_in * sizeof(int));
-    int *act = (int *) malloc((size_t) cap * sizeof(int));
-    double *Xact = (double *) malloc((size_t) n * cap * sizeof(double));
-    double *bout = (double *) malloc((size_t) (ps + 1) * sizeof(double));
-    if (!cnt || !rep || !act || !Xact || !bout)
+    int *cnt = R_Calloc((size_t) nm_in, int);
+    int *rep = R_Calloc((size_t) nm_in, int);
+    int *act = R_Calloc((size_t) cap, int);
+    double *Xact = R_Calloc((size_t) n * cap, double);
+    double *bout = R_Calloc((size_t) (ps + 1), double);
+    /* group the recorded sweeps by model and keep the best nm_in of them */
+    double *gic = R_Calloc((size_t) lenf, double);
+    int *gcnt = R_Calloc((size_t) lenf, int);
+    int *grep = R_Calloc((size_t) lenf, int);
+    int ng = patgroups(omat, oic, lenf, ps, gic, gcnt, grep);
+    *nm = ng < nm_in ? ng : nm_in;
+    for (int g = 0; g < *nm; g++)
     {
-        free(cnt);
-        free(rep);
-        free(act);
-        free(Xact);
-        free(bout);
-        return 1;
+        micout[g] = gic[g];
+        cnt[g] = gcnt[g];
+        rep[g] = grep[g];
     }
-    if (summtab(oic, lenf, nm_in, micout, cnt, rep, nm))
-    {
-        free(cnt);
-        free(rep);
-        free(act);
-        free(Xact);
-        free(bout);
-        return 1;
-    }
+    R_Free(gic);
+    R_Free(gcnt);
+    R_Free(grep);
     int m = *nm;
     for (size_t t = 0; t < (size_t) nr * m; t++) coef[t] = 0.0;
     for (int i = 0; i < m; i++)
@@ -2299,10 +3198,10 @@ int glmsumm(const double *y, const double *X, const double *pw, int n, int p, co
             coef[(size_t)(act[j] + 1) + (size_t) i * nr] = bout[j + 1];
         frqout[i] = (double) cnt[i] / (double) lenf;
     }
-    free(cnt);
-    free(rep);
-    free(act);
-    free(Xact);
-    free(bout);
+    R_Free(cnt);
+    R_Free(rep);
+    R_Free(act);
+    R_Free(Xact);
+    R_Free(bout);
     return 0;
 }

@@ -27,8 +27,9 @@
 #   varcomp    a list list(sigma2b, sigma2e) of variance components
 #              used with Z
 #   V          the marginal covariance V (n x n), supplied directly
-#   max.size   the maximal number of fixed predictors in a candidate model,
-#              default is ncol(x)
+#   max.size   the maximal number of fixed predictors in a candidate model;
+#              default NULL: the abess cap round(n / (log(log n) log p)) held in
+#              [2, p]; ncol(x) gives no cap
 #   permute    the coordinate visiting order within each Gibbs sweep. TRUE
 #              draws a fresh random permutation each sweep, so every
 #              predictor is updated exactly once per sweep (without
@@ -40,7 +41,8 @@
 #   ebic.gamma the parameter for extended BIC, default is 1.  Held at the
 #              consistency floor: a value below max(0, 1 - log(n)/(2*log(p))) is
 #              raised to it and a value above 1 is lowered (Chen & Chen, 2012)
-#   criterion  the model selection criterion: AIC, BIC, AICc or exBIC
+#   criterion  the model selection criterion: SIC (the default), AIC, BIC, AICc or exBIC
+#              (abess's criterion, -2logLik + m log(p) log(log(n)))
 #   cor.check optional correlation threshold; NULL (default) skips the
 #            check.  A scalar such as 0.9999 stops if any pair of predictors has
 #            absolute correlation above it.
@@ -51,23 +53,26 @@
 #   threshold), var.names, coef (the coefficient matrix of the top
 #   n.models models), model.ic and model.freq (the criterion
 #   and visit frequency of each top model), ic.trace (the criterion at
-#   every generation), criterion (the criterion name) and, when the random part
+#   every generation), criterion (the criterion name), marginal.prob.rb,
+#   model.prob.rb and rb.unvisited (the Rao-Blackwellised inclusion probabilities
+#   and model probabilities, as in glmGibbs) and, when the random part
 #   is given via group or Z + varcomp, re (the random-effect BLUPs used for
 #   conditional prediction; a directly supplied V gives the fit without re).
 #   Has print, summary, coef and plot methods.
 lmeGibbs <- function(y, x, group = NULL, Z = NULL, varcomp = NULL, V = NULL,
-                     max.size = ncol(x), permute = TRUE, n.models = 10,
+                     max.size = NULL, permute = TRUE, n.models = 10,
                      threshold = 0.9, n.draws = 1000, inv.temp = 0.5,
                      ebic.gamma = 1,
-                     criterion = c("AIC", "BIC", "AICc", "exBIC"),
+                     criterion = c("SIC", "AIC", "BIC", "AICc", "exBIC"),
                      cor.check = NULL){
   criterion <- match.arg(criterion)
-  info.code <- match(criterion, c("AIC", "BIC", "AICc", "exBIC")) - 1L
+  info.code <- match(criterion, c("AIC", "BIC", "AICc", "exBIC", "SIC")) - 1L
 
   x <- as.matrix(x)
   p <- ncol(x)
   var.names <- colnames(x)
   if (is.null(var.names)) var.names <- paste0("V", seq_len(p))
+  if (is.null(max.size)) max.size <- .ibgs.cap(nrow(x), p)
   storage.mode(x) <- "double"
 
   if (!is.null(cor.check)) .check.high.cor(x, var.names, cor.check)
@@ -78,11 +83,20 @@ lmeGibbs <- function(y, x, group = NULL, Z = NULL, varcomp = NULL, V = NULL,
   # exBIC is selection-consistent only above the Chen & Chen (2012) gamma floor
   ebic.gamma <- .ebic.gamma.floor(ebic.gamma, criterion, nrow(x), p)
 
+  # n.models = Inf keeps every distinct recorded model (at most n.draws of them)
+  if (is.infinite(n.models)) n.models <- n.draws
+
   out <- .Call("lme_gibbs_glm",
                wh$ystar, wh$xstar, wh$istar,
                max.size, permute, n.draws, inv.temp, ebic.gamma, info.code,
                wh$logdetV0, n.models,
                PACKAGE = "IBGS")
 
-  .lme.result(out, y, x, var.names, wh, inv.temp, criterion, threshold)
+  result <- .lme.result(out, y, x, var.names, wh, inv.temp, criterion, threshold)
+  result$marginal.prob.rb <- out$v.prob.rb
+  result$model.prob.rb    <- out$model.prob.rb
+  result$rb.unvisited     <- out$rb.unvisited
+  .ibgs.cap.check(result, out$size.trace, max.size,
+                  .ibgs.prior.size(criterion, nrow(x), p, ebic.gamma))
 }
+

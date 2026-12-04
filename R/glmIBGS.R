@@ -30,7 +30,8 @@
 #   ebic.gamma the parameter for extended BIC, default is 1.  Held at the
 #              consistency floor: a value below max(0, 1 - log(n)/(2*log(p))) is
 #              raised to it and a value above 1 is lowered (Chen & Chen, 2012)
-#   criterion  the selected model selection criterion from AIC, AICc, BIC and exBIC
+#   criterion  the selected model selection criterion from AIC, AICc, BIC, exBIC and
+#              SIC (abess's criterion, -2logLik + m log(p) log(log(n)))
 #   family     the model family: "gaussian", "binomial" or "poisson"
 #   weights    optional prior weights (length nrow(x)); as in
 #              glm().  For the binomial family y may be a fraction
@@ -56,13 +57,13 @@
 glmIBGS <- function(y, x, n.refine = 3, n.models = 10, block.size = 30,
                               n.keep = 20, threshold = 0.9, permute = TRUE,
                               n.draws = 250, inv.temp = 0.5, ebic.gamma = 1,
-                              criterion = c("AIC", "BIC", "AICc", "exBIC"),
+                              criterion = c("SIC", "AIC", "BIC", "AICc", "exBIC"),
                               family = c("gaussian", "binomial", "poisson"),
                               weights = NULL, n.cores = 1L, cor.check = NULL){
   criterion <- match.arg(criterion)
   family    <- match.arg(family)
   # map the string options to the 0-based integer codes the C layer expects
-  info.code   <- match(criterion, c("AIC", "BIC", "AICc", "exBIC")) - 1L
+  info.code   <- match(criterion, c("AIC", "BIC", "AICc", "exBIC", "SIC")) - 1L
   family.code <- match(family, c("gaussian", "binomial", "poisson")) - 1L
 
   x <- as.matrix(x)
@@ -98,5 +99,7 @@ glmIBGS <- function(y, x, n.refine = 3, n.models = 10, block.size = 30,
   result$threshold         <- threshold
   result$var.names         <- var.names
   result$linear.predictors <- .ibgs.lp(result, x)
+  if (family %in% c("binomial", "poisson"))      # response-scale averaged means
+    result$fitted.values <- .ibgs.mu(result, x)
   return(result)
 }

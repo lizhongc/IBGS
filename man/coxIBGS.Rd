@@ -15,7 +15,7 @@ coxIBGS(
   n.draws = 250,
   inv.temp = 0.5,
   ebic.gamma = 1,
-  criterion = c("AIC", "BIC", "AICc", "exBIC"),
+  criterion = c("SIC", "AIC", "BIC", "AICc", "exBIC"),
   weights = NULL,
   n.cores = 1L,
   cor.check = NULL
@@ -36,7 +36,7 @@ coxIBGS(
 
 \item{n.keep}{the number of selected predictors in the first step, default 20}
 
-\item{threshold}{the threshold to select the important predictors, default 0.9}
+\item{threshold}{the threshold to select the important predictors, default 0.9. Between refinement iterations the predictors whose inclusion probability in the combined chain exceeds it form the important set, which is kept in every block fit of the next screen; if none exceeds it, only the most probable one is kept.}
 
 \item{permute}{the coordinate visiting order within each Gibbs sweep.
 \code{TRUE} (default) draws a fresh random permutation each sweep, so every
@@ -55,7 +55,8 @@ smaller value is raised to that floor and a larger one lowered to 1, with a
 message reporting the change.  \code{d} is the number of events, the
 effective sample size the Cox criterion penalises with.}
 
-\item{criterion}{the model selection criterion: AIC, BIC, AICc or exBIC}
+\item{criterion}{the model selection criterion: SIC (the default), AIC, BIC, AICc or exBIC
+(\code{-2 log PL + m log(p) log(log(d))}, \code{d} the number of events)}
 
 \item{weights}{optional prior case weights (length \code{nrow(x)}); defaults
 to all ones}

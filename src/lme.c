@@ -71,7 +71,7 @@ void lmewsfree(lmewst *ws)
     R_Free(ws->Xb);
 }
 
-int runlmegb(const double *ystar, const double *Xstar, const double *istar, int n, int p1, int p2, const int *smod, int perm, int len, double k, double gamma, int p0, int info, double ldv0, int nvars, rngt *rng, int *omat, double *ofrq, double *oic, lmewst *wsi)
+int runlmegb(const double *ystar, const double *Xstar, const double *istar, int n, int p1, int p2, const int *smod, int perm, int len, double k, double gamma, int p0, int info, double ldv0, int nvars, rngt *rng, int *omat, double *ofrq, double *orb, double *oic, rbmt *rbm, lmewst *wsi)
 {
     int ptot  = p1 + p2;
     int ptot1 = ptot + 1;                 /* + intercept (column 0 = istar) */
@@ -180,6 +180,16 @@ int runlmegb(const double *ystar, const double *Xstar, const double *istar, int 
 
     if (ofrq)
         for (a = 0; a < p1; a++) ofrq[a] = 0.0;
+    if (orb)
+        for (a = 0; a < p1; a++) orb[a] = 0.0;
+
+    /* key of the current model for the Rao-Blackwell model masses (see rbmt):
+     * XOR of zkey over the included toggleable coordinates */
+    uint64_t rkey = 0;
+    if (rbm)
+        for (a = 0; a < p1; a++)
+            if (inc[a])
+                rkey ^= zkey(a);
 
     int nsweep = 2 * len;
     for (int sw = 0; sw < nsweep; sw++)
@@ -199,12 +209,22 @@ int runlmegb(const double *ystar, const double *Xstar, const double *istar, int 
                 ord[u] = tmp;
             }
         }
+        int rec = (sw >= len);                 /* recorded sweep: RB terms */
         for (int step = 0; step < p1; step++)
         {
             int j = perm ? ord[step] : step;
 
+            /* blocked moves: the other side is outside the support, so the full
+             * conditional of coordinate j is its current value */
             int pnsel = nsel + (inc[j] ? -1 : 1);
-            if (pnsel < 1 || pnsel > nvars) continue;
+            if (pnsel < 1 || pnsel > nvars)
+            {
+                if (rec && orb)
+                    orb[j] += inc[j];
+                if (rec && rbm)
+                    rbmadd(rbm, rkey, 1.0);
+                continue;
+            }
 
             /* Splice coordinate j into (or out of) the sorted active list at its
              * ascending position.  r and drop are kept because a rejected proposal
@@ -228,6 +248,24 @@ int runlmegb(const double *ystar, const double *Xstar, const double *istar, int 
             }
             double propic = LME_IC(pq, ok);
 
+            /* Rao-Blackwell terms, before the accept step, so they depend on
+             * gamma_-j only; every score is an exact fit, so they are exact */
+            if (rec && (orb || rbm))
+            {
+                double cj = condin(curic, propic, ok, drop, k);
+                if (orb)
+                    orb[j] += cj;
+                if (rbm)
+                {
+                    uint64_t hin = drop ? rkey : rkey ^ zkey(j);
+                    uint64_t hout = drop ? rkey ^ zkey(j) : rkey;
+                    if (cj > 0.0)
+                        rbmadd(rbm, hin, cj);
+                    if (cj < 1.0)
+                        rbmadd(rbm, hout, 1.0 - cj);
+                }
+            }
+
             int accept = 0;
             if (ok)
             {
@@ -239,6 +277,8 @@ int runlmegb(const double *ystar, const double *Xstar, const double *istar, int 
                     curic = propic;
                     nsel = pnsel;
                     nact = pq;                 /* the spliced list is now current */
+                    if (rbm)
+                        rkey ^= zkey(j);
                 }
             }
             if (!accept)
@@ -274,6 +314,8 @@ int runlmegb(const double *ystar, const double *Xstar, const double *istar, int 
 
     if (ofrq)
         for (a = 0; a < p1; a++) ofrq[a] /= (double) len;
+    if (orb)
+        for (a = 0; a < p1; a++) orb[a] /= (double) len;
 
     #undef LME_IC
     #undef BUILD_ACTIVE
@@ -405,7 +447,7 @@ static int lmescrbl(const double *ystar, const double *Xstar, const double *ista
 
         rngt rng;
         rngseed(&rng, seeds[b]);
-        int rc = runlmegb(ystar, Xb, istar, n, pb, nS2, s0, perm, len, k, gamma, p0, info, ldv0, pb + nS2, &rng, NULL, fr, NULL, ws);
+        int rc = runlmegb(ystar, Xb, istar, n, pb, nS2, s0, perm, len, k, gamma, p0, info, ldv0, pb + nS2, &rng, NULL, fr, NULL, NULL, NULL, ws);
         if (rc)
         {
             #ifdef _OPENMP
@@ -433,17 +475,16 @@ static int lmescrbl(const double *ystar, const double *Xstar, const double *ista
 /* Public entry points.                                               */
 /* ------------------------------------------------------------------ */
 
-int lmegbsam(const double *ystar, const double *Xstar, const double *istar, int n, int p, int nvars, int perm, int len, double k, double gamma, int info, double ldv0, int *mbuf, double *sicbuf, double *vpbuf)
+int lmegbsam(const double *ystar, const double *Xstar, const double *istar, int n, int p, int nvars, int perm, int len, double k, double gamma, int info, double ldv0, int *mbuf, double *sicbuf, double *vpbuf, double *rbbuf, rbmt *rbm)
 {
     if (nvars < 1) nvars = 1;
     if (nvars > p) nvars = p;
 
     /* zeroed: the chain starts from the empty model (intercept only) */
-    int *s0 = (int *) calloc((size_t) p, sizeof(int));
-    if (!s0) return 1;
+    int *s0 = R_Calloc((size_t) p, int);
 
-    int fail = runlmegb(ystar, Xstar, istar, n, p, 0, s0, perm, len, k, gamma, p, info, ldv0, nvars, /*rng=*/NULL, mbuf, vpbuf, sicbuf, /*ws=*/NULL);
-    free(s0);
+    int fail = runlmegb(ystar, Xstar, istar, n, p, 0, s0, perm, len, k, gamma, p, info, ldv0, nvars, /*rng=*/NULL, mbuf, vpbuf, rbbuf, sicbuf, rbm, /*ws=*/NULL);
+    R_Free(s0);
     return fail;
 }
 
@@ -499,16 +540,26 @@ int lmeibgsel(const double *ystar, const double *Xstar, const double *istar, int
         double *fr = ws.fr;
         gathcols(Xstar, n, xs, ps, Xs);
         for (int i = 0; i < ps; i++) s0[i] = 0;
-        fail = runlmegb(ystar, Xs, istar, n, ps, 0, s0, perm, len, k, gamma, p0, info, ldv0, ps, NULL, NULL, fr, NULL, NULL);
+        fail = runlmegb(ystar, Xs, istar, n, ps, 0, s0, perm, len, k, gamma, p0, info, ldv0, ps, NULL, NULL, fr, NULL, NULL, NULL, NULL);
         if (fail) break;
 
+        /* THRESHOLD: rebuild S2 from the candidates with fr > tau.  If none
+         * clears tau, keep only the most probable candidate (the first in column
+         * order on ties; none if every probability is zero), so the next screen
+         * conditions on the strongest signal without forcing the other
+         * candidates into every block fit. */
         int cnt = 0;
-        for (int i = 0; i < ps; i++) if (fr[i] > tau) cnt++;
+        int top = 0;
+        for (int i = 0; i < ps; i++)
+        {
+            if (fr[i] > tau) cnt++;
+            if (fr[i] > fr[top]) top = i;
+        }
         memset(inS2, 0, (size_t) p * sizeof(int));
         nS2 = 0;
         for (int i = 0; i < ps; i++)
         {
-            if (cnt > 1 ? (fr[i] > tau) : 1)
+            if (cnt > 0 ? (fr[i] > tau) : (i == top && fr[i] > 0.0))
             {
                 S2[nS2] = xs[i];
                 inS2[xs[i]] = 1;
@@ -579,7 +630,7 @@ int lmeibgrun(const double *ystar, const double *Xstar, const double *istar, int
     double *fr = R_Calloc((size_t) ps, double);
 
     gathcols(Xstar, n, xs, ps, Xs);
-    int fail = runlmegb(ystar, Xs, istar, n, ps, 0, s0, perm, lenf, k, gamma, p, info, ldv0, ps, NULL, omat, fr, oic, NULL);
+    int fail = runlmegb(ystar, Xs, istar, n, ps, 0, s0, perm, lenf, k, gamma, p, info, ldv0, ps, NULL, omat, fr, NULL, oic, NULL, NULL);
 
     if (!fail)
     {
@@ -646,35 +697,33 @@ void lmecoef(const double *ystar, const double *D, int n, int q, double *bout)
  * WHITENED data -- the representative design is D = [istar | active Xstar columns]
  * and lmecoef returns the ORIGINAL-space [intercept, beta] -- so coef is nr = p+1
  * rows (intercept in row 0).  omat/oic/xs as in glmsumm; micout/frqout length
- * nm_in.  Writes *nm models.  summnm/summtab are shared from glm.c.  Returns 0,
- * or 1 on allocation failure. */
+ * nm_in.  Writes *nm models.  The recorded sweeps are grouped by model with
+ * patgroups (shared from glm.c), as in glmsumm.  Main thread only (R_Calloc).
+ * Returns 0. */
 int lmesumm(const double *ystar, const double *Xstar, const double *istar, int n, int p, const int *xs, int ps, const int *omat, const double *oic, int lenf, int nm_in, double *coef, double *micout, double *frqout, int *nm)
 {
     int nr = p + 1;
     int cap = ps > 0 ? ps : 1;
-    int *cnt = (int *) malloc((size_t) nm_in * sizeof(int));
-    int *rep = (int *) malloc((size_t) nm_in * sizeof(int));
-    int *act = (int *) malloc((size_t) cap * sizeof(int));
-    double *D = (double *) malloc((size_t) n * (cap + 1) * sizeof(double));
-    double *bout = (double *) malloc((size_t) (ps + 1) * sizeof(double));
-    if (!cnt || !rep || !act || !D || !bout)
+    int *cnt = R_Calloc((size_t) nm_in, int);
+    int *rep = R_Calloc((size_t) nm_in, int);
+    int *act = R_Calloc((size_t) cap, int);
+    double *D = R_Calloc((size_t) n * (cap + 1), double);
+    double *bout = R_Calloc((size_t) (ps + 1), double);
+    /* group the recorded sweeps by model (inclusion pattern), as glmsumm does */
+    double *gic = R_Calloc((size_t) lenf, double);
+    int *gcnt = R_Calloc((size_t) lenf, int);
+    int *grep = R_Calloc((size_t) lenf, int);
+    int ng = patgroups(omat, oic, lenf, ps, gic, gcnt, grep);
+    *nm = ng < nm_in ? ng : nm_in;
+    for (int g = 0; g < *nm; g++)
     {
-        free(cnt);
-        free(rep);
-        free(act);
-        free(D);
-        free(bout);
-        return 1;
+        micout[g] = gic[g];
+        cnt[g] = gcnt[g];
+        rep[g] = grep[g];
     }
-    if (summtab(oic, lenf, nm_in, micout, cnt, rep, nm))
-    {
-        free(cnt);
-        free(rep);
-        free(act);
-        free(D);
-        free(bout);
-        return 1;
-    }
+    R_Free(gic);
+    R_Free(gcnt);
+    R_Free(grep);
     int m = *nm;
     for (size_t t = 0; t < (size_t) nr * m; t++) coef[t] = 0.0;
     for (int i = 0; i < m; i++)
@@ -697,10 +746,10 @@ int lmesumm(const double *ystar, const double *Xstar, const double *istar, int n
             coef[(size_t)(act[j] + 1) + (size_t) i * nr] = bout[j + 1];
         frqout[i] = (double) cnt[i] / (double) lenf;
     }
-    free(cnt);
-    free(rep);
-    free(act);
-    free(D);
-    free(bout);
+    R_Free(cnt);
+    R_Free(rep);
+    R_Free(act);
+    R_Free(D);
+    R_Free(bout);
     return 0;
 }

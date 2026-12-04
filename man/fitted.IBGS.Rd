@@ -14,7 +14,9 @@
 }
 \value{
 a numeric vector of model-averaged fitted values on the training data (length
-equal to the number of training observations).
+equal to the number of training observations). For binomial and poisson fits the
+response-scale values are the weighted average of the models' fitted means (see
+\code{\link{predict.IBGS}}).
 }
 \description{
 The model-averaged fitted values on the training data, on the response (default)

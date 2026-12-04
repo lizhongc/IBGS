@@ -184,6 +184,51 @@ plot.IBGS <- function(x, which = c("ictrace", "margprob", "modelfreq",
 # glm_coef/cox_coef/lme_coef .Call wrappers -- is gone.  The samplers attach
 # marginal.prob, selected.vars, threshold, var.names (and, for lme, the
 # random-effect block) and the averaged training linear.predictors around this.
+# Default size cap of the Gibbs samplers (max.size = NULL): the abess default
+# support-size limit round(n / (log(log n) log p)) (Zhu et al., 2020), held in
+# [2, p].  For n <= 2 (log(log n) <= 0) or p < 2 the cap is p.
+.ibgs.cap <- function(n, p) {
+  if (n < 3 || p < 2) return(as.integer(p))
+  as.integer(min(p, max(2, round(n / (log(log(n)) * log(p))))))
+}
+
+# Expected model size p * theta under the independent Bernoulli(theta) prior that a
+# criterion with a constant penalty c per predictor implies: exp(-IC / 2) is
+# exp(-BIC / 2) times r^|model|, r = exp(-(c - log n) / 2), so theta = r / (1 + r).
+# n is the sample size in the criterion's log(n) (the event count for cox).  NA for
+# AICc, whose penalty is not constant per predictor.
+.ibgs.prior.size <- function(criterion, n, p, ebic.gamma) {
+  pen <- switch(criterion,
+                AIC   = 2,
+                BIC   = log(n),
+                AICc  = NA_real_,
+                exBIC = log(n) + 2 * ebic.gamma * log(p),
+                SIC   = log(p) * log(log(n)))
+  p * stats::plogis(-(pen - log(n)) / 2)
+}
+
+# Record the size cap, the implied prior size and the share of recorded models at
+# the cap on the result, and warn when the cap binds: the prior expects more
+# predictors than the cap allows and at least 10% of the recorded models sit at
+# the cap, so the probabilities are conditional on the cap.
+#   result     an "IBGS" object;  size.trace  predictors in each recorded model
+#   max.size   the cap;  prior.size  from .ibgs.prior.size()
+# Value: result with components max.size, prior.size and at.cap added.
+.ibgs.cap.check <- function(result, size.trace, max.size, prior.size) {
+  result$max.size   <- max.size
+  result$prior.size <- prior.size
+  result$at.cap     <- mean(size.trace == max.size)
+  if (!is.na(prior.size) && prior.size > max.size && result$at.cap >= 0.1)
+    warning(sprintf(paste0("the %s criterion implies a prior expecting %.1f predictors ",
+                           "but 'max.size' is %d (%.0f%% of recorded models at the cap): ",
+                           "the inclusion probabilities are conditional on the cap; check ",
+                           "their sensitivity to 'max.size' or use a criterion with a ",
+                           "larger penalty (e.g. exBIC)"),
+                    result$criterion, prior.size, as.integer(max.size),
+                    100 * result$at.cap), call. = FALSE)
+  result
+}
+
 .ibgs.object <- function(out, inv.temp, criterion, family, has.intercept) {
   obj <- structure(
     list(n.models      = ncol(out$coef),
@@ -294,6 +339,40 @@ plot.IBGS <- function(x, which = c("ictrace", "margprob", "modelfreq",
                         "cor.check = NULL to skip the check."),
                  thresh, paste(pairs, collapse = ", "), more),
          call. = FALSE)
+  }
+  invisible(NULL)
+}
+
+# Internal helper: warn when the best model separates the data.
+#
+# For binomial and poisson fits the maximum likelihood estimate does not exist
+# when a model (quasi-)separates the data: some fitted means go to the boundary
+# and the deviance can be driven towards zero.  BIC-type criteria then keep
+# improving as predictors are added, so the chain is drawn to large models near
+# the size cap, and every fit there needs many Newton steps, which makes the run
+# slow.  This routine applies glm.fit()'s own test to the best retained model --
+# a fitted probability within 10 * .Machine$double.eps of 0 or 1 (binomial), or a
+# fitted rate within it of 0 (poisson) -- and warns, naming the remedy.
+#
+# Arguments:
+#   object    the "IBGS" result (coef, family, criterion)
+#   x         the design matrix the sampler was run on
+#
+# Value: invisible NULL; called for its warning.
+.check.separation <- function(object, x) {
+  fam <- object$family
+  if (!(fam %in% c("binomial", "poisson"))) return(invisible(NULL))
+  eps <- 10 * .Machine$double.eps
+  mu  <- .ibgs.response(.ibgs.lp(object, x, average = FALSE, model = 1), fam, "response")
+  bad <- if (fam == "binomial") mu < eps | mu > 1 - eps else mu < eps
+  if (any(bad)) {
+    what <- if (fam == "binomial") "fitted probabilities numerically 0 or 1" else "fitted rates numerically 0"
+    fix  <- if (object$criterion == "exBIC") "a smaller 'max.size'" else "criterion = \"exBIC\" or a smaller 'max.size'"
+    warning(sprintf(paste0("the best model has %s for %d of %d observations: it ",
+                           "(quasi-)separates the data. The criterion can then favour ",
+                           "large near-separated models, which are slow to fit and ",
+                           "poorly sampled; consider %s."),
+                    what, sum(bad), length(bad), fix), call. = FALSE)
   }
   invisible(NULL)
 }

@@ -1,19 +1,24 @@
 Package: IBGS
 Type: Package
 Title: Iterated Block Gibbs Sampler for Ultrahigh-Dimensional Variable Selection and Model Averaging
-Version: 1.1.1
+Version: 1.1.0
 Authors@R:
     person("Lizhong", "Chen", , "chen.l@wehi.edu.au",
            role = c("aut", "cre"))
-Description: Variable selection for generalized linear models and the Cox
-    proportional-hazards model in ultrahigh dimensions via the iterated block
-    Gibbs sampler (IBGS). The sampler is implemented in C with parallel block
-    screening through 'OpenMP', and supports the gaussian, binomial and poisson
-    families (fitted by least squares or iteratively reweighted least squares)
-    as well as the Cox model for survival analysis (fitted by its Efron partial
-    likelihood), together with the AIC, BIC, AICc and extended BIC model
-    selection criteria.
+Description: Variable selection for generalized linear models, the Cox
+    proportional-hazards model and linear mixed models in ultrahigh dimensions
+    via the iterated block Gibbs sampler (IBGS). The sampler is implemented in C
+    with parallel block screening through 'OpenMP', and supports the gaussian,
+    binomial and poisson families (fitted by least squares or iteratively
+    reweighted least squares), the Cox model for survival analysis (fitted by
+    its Efron partial likelihood) and linear mixed models with fixed-effect
+    selection, together with the AIC, BIC, AICc, extended BIC and special
+    information criterion (SIC) model selection criteria. It returns marginal
+    inclusion probabilities, including Rao-Blackwellised estimates, and
+    model-averaged coefficients and predictions.
 License: GPL-3
+URL: https://github.com/lizhongc/IBGS
+BugReports: https://github.com/lizhongc/IBGS/issues
 Encoding: UTF-8
 Depends:
     R (>= 3.5.0)

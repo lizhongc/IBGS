@@ -11,8 +11,8 @@ with parallel block screening through OpenMP, and supports the gaussian,
 binomial and poisson families (fitted by least squares or iteratively
 reweighted least squares), the Cox model for survival analysis (fitted by its
 Efron partial likelihood), and the fixed-effect part of a linear mixed model
-(fitted on whitened data).  Candidate models are compared by the AIC, BIC,
-AICc or extended BIC criterion.
+(fitted on whitened data).  Candidate models are compared by the special
+information criterion of abess (SIC, the default), AIC, BIC, AICc or extended BIC.
 }
 \details{
 Each model type comes with two samplers: a \emph{block} sampler that splits the
